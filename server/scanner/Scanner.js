@@ -52,7 +52,7 @@ class Scanner {
       const searchISBN = options.isbn || libraryItem.media.isbn
       const searchASIN = options.asin || libraryItem.media.asin
 
-      const results = await BookFinder.search(libraryItem, provider, searchTitle, searchAuthor, searchISBN, searchASIN, { maxFuzzySearches: 2 })
+      const results = await BookFinder.search(libraryItem, provider, searchTitle, searchAuthor, searchISBN, searchASIN, { maxFuzzySearches: 2, quickMatch: true })
       if (!results.length) {
         return {
           warning: `No ${provider} match found`
@@ -197,10 +197,13 @@ class Scanner {
     const updatePayload = {}
 
     for (const key in matchData) {
-      if (matchData[key] && detailKeysToUpdate.includes(key)) {
+      // Match metadata can be a deliberate false (e.g. explicit: false),
+      // so guard on presence rather than truthiness.
+      const matchValue = matchData[key]
+      if ((matchValue || matchValue === false) && detailKeysToUpdate.includes(key)) {
         if (key === 'narrator') {
           if (!libraryItem.media.narrators?.length || options.overrideDetails) {
-            updatePayload.narrators = matchData[key]
+            updatePayload.narrators = matchValue
               .split(',')
               .map((v) => v.trim())
               .filter((v) => !!v)
@@ -208,11 +211,11 @@ class Scanner {
         } else if (key === 'genres') {
           if (!libraryItem.media.genres.length || options.overrideDetails) {
             let genresArray = []
-            if (Array.isArray(matchData[key])) genresArray = [...matchData[key]]
+            if (Array.isArray(matchValue)) genresArray = [...matchValue]
             else {
               // Genres should always be passed in as an array but just incase handle a string
-              Logger.warn(`[Scanner] quickMatch genres is not an array ${matchData[key]}`)
-              genresArray = matchData[key]
+              Logger.warn(`[Scanner] quickMatch genres is not an array ${matchValue}`)
+              genresArray = matchValue
                 .split(',')
                 .map((v) => v.trim())
                 .filter((v) => !!v)
@@ -222,16 +225,24 @@ class Scanner {
         } else if (key === 'tags') {
           if (!libraryItem.media.tags.length || options.overrideDetails) {
             let tagsArray = []
-            if (Array.isArray(matchData[key])) tagsArray = [...matchData[key]]
+            if (Array.isArray(matchValue)) tagsArray = [...matchValue]
             else
-              tagsArray = matchData[key]
+              tagsArray = matchValue
                 .split(',')
                 .map((v) => v.trim())
                 .filter((v) => !!v)
             updatePayload[key] = tagsArray
           }
-        } else if (!libraryItem.media[key] || options.overrideDetails) {
-          updatePayload[key] = matchData[key]
+        } else if (
+          // Only supplied content-flag booleans (e.g. explicit: false) can
+          // replace an existing opposite value; other fields still fill
+          // only when empty.
+          ((key === 'explicit' || key === 'abridged') && typeof matchValue === 'boolean'
+            ? libraryItem.media[key] !== matchValue
+            : !libraryItem.media[key]) ||
+          options.overrideDetails
+        ) {
+          updatePayload[key] = matchValue
         }
       }
     }

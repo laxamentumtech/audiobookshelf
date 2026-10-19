@@ -1,11 +1,172 @@
+const os = require('os')
+const Path = require('path')
+const fs = require('fs')
 const { expect } = require('chai')
 const { Sequelize } = require('sequelize')
 const sinon = require('sinon')
 
 const Database = require('../../../server/Database')
-const Logger = require('../../../server/Logger')
 const Scanner = require('../../../server/scanner/Scanner')
+const BookFinder = require('../../../server/finders/BookFinder')
+const Logger = require('../../../server/Logger')
 
+describe('Scanner quick match explicit flag', () => {
+  let searchStub
+  let libraryItem
+  let previousServerSettings
+
+  beforeEach(async () => {
+    previousServerSettings = Database.serverSettings
+    global.ServerSettings = {
+      metadataFileFormat: 'json',
+      storeMetadataWithItem: false,
+      scannerPreferMatchedMetadata: false
+    }
+    Database.serverSettings = { scannerPreferMatchedMetadata: false }
+    Database.sequelize = new Sequelize({ dialect: 'sqlite', storage: ':memory:', logging: false })
+    Database.sequelize.uppercaseFirst = (str) => (str ? `${str[0].toUpperCase()}${str.substr(1)}` : str)
+    global.MetadataPath = Path.join(os.tmpdir(), `abs-quickmatch-${Date.now()}`)
+    await Database.buildModels()
+
+    searchStub = sinon.stub(BookFinder, 'search')
+    searchStub.resolves([])
+    sinon.stub(Logger, 'info')
+    sinon.stub(Logger, 'debug')
+
+    const library = await Database.libraryModel.create({ name: 'Test Library', mediaType: 'book' })
+    const libraryFolder = await Database.libraryFolderModel.create({ path: '/test', libraryId: library.id })
+    const book = await Database.bookModel.create({ title: 'Quick Match Book', audioFiles: [], tags: [], narrators: [], genres: [], chapters: [] })
+    const item = await Database.libraryItemModel.create({
+      path: '/test/quick-match-book',
+      isFile: false,
+      libraryFiles: [],
+      mediaId: book.id,
+      mediaType: 'book',
+      libraryId: library.id,
+      libraryFolderId: libraryFolder.id
+    })
+    libraryItem = await Database.libraryItemModel.getExpandedById(item.id)
+  })
+
+  afterEach(async () => {
+    sinon.restore()
+    await Database.sequelize.sync({ force: true })
+    await Database.sequelize.close()
+    Database.serverSettings = previousServerSettings
+    if (global.MetadataPath) {
+      await fs.promises.rm(global.MetadataPath, { recursive: true, force: true }).catch(() => {})
+      delete global.MetadataPath
+    }
+  })
+
+  // Runs the real update path: Scanner.quickMatchLibraryItem with a stubbed
+  // BookFinder, asserting the stored result (payload semantics), not the
+  // source.
+  const quickMatch = () => Scanner.quickMatchLibraryItem(null, libraryItem, { provider: 'audiobookdb' })
+
+  it('applies a deliberate explicit: false from the provider match', async () => {
+    // The stored item is marked explicit; the provider's explicit: false
+    // must override it to false (a payload guard that treated false as
+    // absent would leave it true).
+    await libraryItem.media.update({ explicit: true })
+
+    searchStub.resolves([{ title: 'Quick Match Book', explicit: false }])
+    const result = await quickMatch()
+
+    expect(result.updated).to.equal(true)
+    const stored = await Database.bookModel.findByPk(libraryItem.media.id)
+    expect(stored.explicit).to.equal(false)
+  })
+
+  it('applies explicit: true when the stored value is unset', async () => {
+    searchStub.resolves([{ title: 'Quick Match Book', explicit: true }])
+    const result = await quickMatch()
+
+    expect(result.updated).to.equal(true)
+    const stored = await Database.bookModel.findByPk(libraryItem.media.id)
+    expect(!!stored.explicit).to.equal(true)
+  })
+
+  it('preserves the stored explicit value when the match omits it', async () => {
+    // Absent/unknown (no explicit key) is not a signal: the existing value
+    // is kept, no update is applied.
+    await libraryItem.media.update({ explicit: true })
+
+    searchStub.resolves([{ title: 'Quick Match Book' }])
+    const result = await quickMatch()
+
+    const stored = await Database.bookModel.findByPk(libraryItem.media.id)
+    expect(!!stored.explicit).to.equal(true)
+    expect(result.updated).to.equal(false)
+  })
+
+  it('preserves the stored explicit value when the match has an explicit null', async () => {
+    // A null explicit (provider reported unknown) is not a signal: the
+    // existing value is kept.
+    await libraryItem.media.update({ explicit: false })
+
+    searchStub.resolves([{ title: 'Quick Match Book', explicit: null }])
+    const result = await quickMatch()
+
+    const stored = await Database.bookModel.findByPk(libraryItem.media.id)
+    expect(stored.explicit).to.equal(false)
+    expect(result.updated).to.equal(false)
+  })
+
+  it('does not apply an unrelated same-prefix book from the relaxed quick-match fallback', async () => {
+    searchStub.restore()
+    // Set the item's author through the real association: authorName is a
+    // getter-only property on Book, so passing it to update() would throw.
+    await libraryItem.media.update({ title: 'Andorra' })
+    await libraryItem.media.updateAuthorsFromRequest(['Kate Reading'], libraryItem.libraryId)
+    libraryItem = await Database.libraryItemModel.getExpandedById(libraryItem.id)
+
+    const audiobookdbStub = sinon.stub(BookFinder.audiobookdb, 'search').callsFake(async (title, author) => {
+      if (author) return []
+      return [{ id: 'andorra-work-1', title: 'Andorra Sector', author: 'A. N. Other' }]
+    })
+    const result = await quickMatch()
+
+    // The real BookFinder search runs: the strict query with the item's
+    // author finds nothing, then the fallback reaches the no-author
+    // main-title query, which returns only the 'Andorra Sector' decoy.
+    // The strict title identity gate rejects it, so automatic matching
+    // abstains instead of consuming the decoy.
+    expect(result.warning).to.equal('No audiobookdb match found')
+    expect(audiobookdbStub.getCalls().map((call) => call.args.slice(0, 2))).to.deep.equal([
+      ['Andorra', 'Kate Reading'],
+      ['andorra', '']
+    ])
+    const stored = await Database.bookModel.findByPk(libraryItem.media.id)
+    expect(stored.title).to.equal('Andorra')
+    // The early no-match return carries no updated flag.
+    expect(result).not.to.have.property('updated')
+  })
+
+  it('does not apply a stored-ASIN fallback when exact resolution does not identify the release', async () => {
+    // Runs the real Scanner.quickMatchLibraryItem and BookFinder.search with
+    // only the provider's transport stubbed: the item's stored ASIN is an
+    // explicit identifier, so a miss on the exact endpoint must yield no
+    // match and never fall back to a title search.
+    searchStub.restore()
+    await libraryItem.media.update({ asin: 'B00XYZ1234' })
+    libraryItem = await Database.libraryItemModel.getExpandedById(libraryItem.id)
+
+    const requestStub = sinon.stub(BookFinder.audiobookdb, '_request')
+    requestStub.resolves(null)
+
+    const result = await quickMatch()
+
+    expect(result.warning).to.equal('No audiobookdb match found')
+    expect(result).not.to.have.property('updated')
+    // Only the exact-ASIN endpoint was consulted; a title search never ran.
+    const paths = requestStub.getCalls().map((c) => c.args[0])
+    expect(paths).to.deep.equal(['/audiobooks/external/audible/B00XYZ1234'])
+    expect(paths).to.not.include('/search')
+    const stored = await Database.bookModel.findByPk(libraryItem.media.id)
+    expect(stored.asin).to.equal('B00XYZ1234')
+  })
+})
 describe('Scanner.quickMatchBookBuildUpdatePayload', () => {
   /** @type {import('../../../server/models/Library')} */
   let library

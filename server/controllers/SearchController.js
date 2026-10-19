@@ -25,7 +25,8 @@ const providerMap = {
   'audible.it': 'Audible.it',
   'audible.in': 'Audible.in',
   'audible.es': 'Audible.es',
-  audnexus: 'Audnexus'
+  audnexus: 'Audnexus',
+  audiobookdb: 'AudiobookDB'
 }
 
 /**
@@ -90,10 +91,24 @@ class SearchController {
       const author = getQueryParamAsString(query, 'author', '')
       const id = getQueryParamAsString(query, 'id', undefined)
 
+      // Explicit ASIN is only meaningful for AudiobookDB and must be an
+      // intentional identifier lookup, never the ASIN-shaped title text.
+      const rawAsin = getQueryParamAsString(query, 'asin', '')
+      let asin = null
+      if (provider === 'audiobookdb' && rawAsin.trim()) {
+        asin = rawAsin.trim().toUpperCase()
+        if (!isValidASIN(asin)) throw new ValidationError('asin', 'is invalid')
+      }
+
+      // An empty title is only allowed with an explicit ASIN
+      if (provider === 'audiobookdb' && !title && !asin) {
+        throw new ValidationError('title', 'is required')
+      }
+
       // Fetch library item
       const libraryItem = id ? await SearchController.fetchLibraryItem(id) : null
 
-      const results = await BookFinder.search(libraryItem, provider, title, author)
+      const results = await BookFinder.search(libraryItem, provider, title, author, undefined, asin)
       res.json(results)
     } catch (error) {
       Logger.error(`[SearchController] findBooks: ${error.message}`)
