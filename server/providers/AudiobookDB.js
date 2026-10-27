@@ -10,10 +10,11 @@ const { isValidASIN, timestampToSeconds, levenshteinSimilarity } = require('../u
  * One candidate per AudiobookDB release (recording). Book-scoped fields
  * (title, description, authors, genres, tags, series, cover) come from the
  * book; release-scoped fields (narrator, publisher, publishedYear, language,
- * duration, ASIN, ISBN, cover) come from the selected release. An explicitly
- * supplied ASIN resolves only its matchedReleaseId; a miss returns no
- * candidates. ASIN-shaped title text is only an opportunistic probe, and a
- * miss falls through to the normal title (+author) search.
+ * duration, ASIN, ISBN, cover) come from the release summary ref returned by
+ * book detail / external lookup; no per-release detail request is made. An
+ * explicitly supplied ASIN resolves only its matchedReleaseId; a miss
+ * returns no candidates. ASIN-shaped title text is only an opportunistic
+ * probe, and a miss falls through to the normal title (+author) search.
  *
  * API: https://audiobookdb.org/api - anonymous access is allowed via the
  * literal `X-API-Key: anonymous` header; an optional real key is read from
@@ -246,12 +247,11 @@ class AudiobookDB {
   }
 
   /**
-   * Release-scoped candidate fields. Works for both BookReleaseRefDTO
-   * entries (no ISBN) and full ReleaseDTO objects from GET /releases/{id},
-   * which is the only DTO that carries the ISBN.
+   * Release-scoped candidate fields, mapped from a BookReleaseRef whose
+   * isbn is optional and absent when blank.
    *
    * @param {Object} bookBase
-   * @param {Object} release
+   * @param {Object} release - BookReleaseRef from book detail / external lookup
    * @returns {Object}
    */
   #mapRelease(bookBase, release) {
@@ -270,21 +270,17 @@ class AudiobookDB {
   }
 
   /**
-   * Build one normalized candidate per release for a book.
+   * Build one normalized candidate per release for a book, mapping each
+   * release ref directly from the book detail / external lookup response.
    *
    * @param {Object} book - AudiobookDB book object (with optional releases[])
-   * @param {Map<string,Object>} [releaseById] - full ReleaseDTOs keyed by release id;
-   *   releases with a fetched detail use it (adding the ISBN), the rest map
-   *   from their ref
    * @returns {Object[]}
    */
-  buildCandidates(book, releaseById = null) {
+  buildCandidates(book) {
     if (!book || !book.id) return []
     const base = this.#bookBase(book)
     const releases = Array.isArray(book.releases) ? book.releases : []
-    const candidates = releases
-      .filter((r) => r?.id)
-      .map((ref) => this.#mapRelease(base, releaseById?.get(ref.id) || ref))
+    const candidates = releases.filter((r) => r?.id).map((ref) => this.#mapRelease(base, ref))
     if (!candidates.length) candidates.push(base)
     return candidates.map((candidate) => {
       for (const key of Object.keys(candidate)) {
@@ -296,53 +292,13 @@ class AudiobookDB {
   }
 
   /**
-   * Rank release IDs by proximity to the library item's runtime (minutes),
-   * keeping the original order as a deterministic stable tie-breaker.
-   * Releases without a parseable duration (and a missing target runtime)
-   * keep their relative position at the end of the ranking.
-   *
-   * @param {string[]} releaseIds
-   * @param {Object[]} [releases] - the refs parallel to releaseIds
-   * @param {number|undefined} targetMinutes
-   * @returns {string[]}
-   */
-  rankReleaseIdsByDuration(releaseIds, releases, targetMinutes) {
-    if (typeof targetMinutes !== 'number' || !Number.isFinite(targetMinutes)) return releaseIds
-    const indexed = releaseIds.map((id, index) => {
-      const duration = this.parseDurationToMinutes(releases?.[index]?.duration)
-      return { id, index, distance: duration == null ? Infinity : Math.abs(duration - targetMinutes) }
-    })
-    indexed.sort((a, b) => (a.distance === b.distance ? a.index - b.index : a.distance - b.distance))
-    return indexed.map((entry) => entry.id)
-  }
-
-  /**
-   * Fetch full release details for a set of release IDs, sequentially,
-   * respecting the shared deadline; a release whose detail request is absent
-   * or misses the deadline is simply left unmapped, and its candidate falls
-   * back to its ref.
-   *
-   * @param {string[]} releaseIds
-   * @param {number} deadline - absolute Date.now() millisecond deadline
-   * @returns {Promise<Map<string,Object>>}
-   */
-  async fetchReleaseDetails(releaseIds, deadline) {
-    const details = new Map()
-    for (const id of releaseIds) {
-      if (Date.now() >= deadline) break
-      const release = await this._request(`/releases/${id}`, 'GET', null, deadline)
-      if (release?.id) details.set(release.id, release)
-    }
-    return details
-  }
-
-  /**
    * Resolve an ASIN to its exact recording.
    *
    * Returns [] when the API does not name the matched release: the other
    * releases of the book are not the queried recording and must not be
-   * substituted. When it does, the matched recording is hydrated from its
-   * full ReleaseDTO (the only source that carries the ISBN).
+   * substituted. When it does, the matched recording is built from its
+   * release ref, which carries the ISBN; the external lookup is the only
+   * request.
    *
    * @param {string} asin
    * @param {number} deadline - absolute Date.now() millisecond deadline
@@ -356,10 +312,7 @@ class AudiobookDB {
     if (!data || !data.id) return []
     const matchedReleaseId = data.matchedReleaseId
     if (!matchedReleaseId) return []
-    const release = data.releases?.find((r) => r?.id === matchedReleaseId)
-    if (!release) return []
-    const details = await this.fetchReleaseDetails([matchedReleaseId], deadline)
-    const candidate = this.buildCandidates(data, details).find((c) => c.releaseId === matchedReleaseId)
+    const candidate = this.buildCandidates(data).find((c) => c.releaseId === matchedReleaseId)
     if (!candidate) return []
     candidate.asin = asin
     return [candidate]
@@ -381,15 +334,15 @@ class AudiobookDB {
    * author string (comma-joined) cannot be a server filter; a second check
    * on the hydrated people is kept as a guard.
    *
-   * The whole chain (throttle waiting plus sequential requests) is bounded
-   * by the aggregate deadline: fulfilled candidates are kept when the
-   * deadline exhausts.
+   * The whole chain (throttle waiting plus one book-detail request per hit)
+   * is bounded by the aggregate deadline: fulfilled candidates are kept
+   * when the deadline exhausts.
    *
    * @param {string} title
    * @param {string} author
    * @param {string} asin
    * @param {number} timeout
-   * @param {{coversOnly?: boolean, libraryItemDurationMinutes?: number}} options
+   * @param {{coversOnly?: boolean}} options
    * @returns {Promise<Object[]>}
    */
   async search(title, author, asin, timeout = this.#responseTimeout, options = {}) {
@@ -442,10 +395,10 @@ class AudiobookDB {
     for (const hit of prefiltered.slice(0, this.#maxBooksPerSearch)) {
       if (!hit?.id || Date.now() >= deadline) break
       if (coversOnly) {
-        // Cover lookups only need the hit's cover image; skip the
-        // /books/ and /releases/ fanout entirely. A hit without a usable
-        // cover source contributes nothing, and its release refs are
-        // dropped so the hit maps to a single work-level candidate.
+        // Cover lookups only need the hit's cover image; skip the /books/
+        // fanout entirely. A hit without a usable cover source contributes
+        // nothing, and its release refs are dropped so the hit maps to a
+        // single work-level candidate.
         const coverUrl = hit.coverImage?.url || hit.image?.url || hit.images?.[0]?.url
         if (!coverUrl) continue
         books.push({ ...hit, releases: [] })
@@ -456,28 +409,8 @@ class AudiobookDB {
       const merged = { ...hit, ...book }
       if (filterByAuthor && !this.bookAuthorsContain(merged, authorNames)) continue
       books.push(merged)
-      const releaseRefs = (Array.isArray(book.releases) ? book.releases : []).filter((release) => release?.id)
-      const releaseIds = releaseRefs.map((release) => release.id)
-      if (releaseIds.length) {
-        // Hydrate the editions closest to the library item's runtime first
-        // (stable on ties): the best match gets its full ReleaseDTO even
-        // when the deadline runs out mid-fanout. Without a target runtime
-        // the existing release order is the order.
-        const ordered = this.rankReleaseIdsByDuration(
-          releaseIds,
-          releaseRefs,
-          typeof options.libraryItemDurationMinutes === 'number' ? options.libraryItemDurationMinutes : undefined
-        )
-        // Full release details are the only source of the ISBN; fetch
-        // sequentially within the shared deadline.
-        const details = await this.fetchReleaseDetails(ordered, deadline)
-        books[books.length - 1] = { ...merged, _releaseDetails: details }
-      }
     }
-    return books.flatMap((book) => {
-      const { _releaseDetails, ...plainBook } = book
-      return this.buildCandidates(plainBook, _releaseDetails || null)
-    })
+    return books.flatMap((book) => this.buildCandidates(book))
   }
 
   /**

@@ -311,12 +311,14 @@ class Scanner {
       if (!Array.isArray(matchData.series)) matchData.series = [{ series: matchData.series, sequence: matchData.sequence }]
       const seriesIdsRemoved = []
       for (const seriesMatchItem of matchData.series) {
+        // Undefined is omitted from Sequelize UPDATEs; null is the native unknown value.
+        const seriesMatchSequence = seriesMatchItem.sequence === undefined || seriesMatchItem.sequence === null ? null : String(seriesMatchItem.sequence)
         const existingSeries = libraryItem.media.series.find((s) => s.name.toLowerCase() === seriesMatchItem.series.toLowerCase())
         if (existingSeries) {
-          if (existingSeries.bookSeries.sequence !== seriesMatchItem.sequence) {
-            existingSeries.bookSeries.sequence = seriesMatchItem.sequence
+          if (existingSeries.bookSeries.sequence !== seriesMatchSequence) {
+            existingSeries.bookSeries.sequence = seriesMatchSequence
             await existingSeries.bookSeries.save()
-            Logger.info(`[Scanner] quickMatchBookBuildUpdatePayload: Updated series sequence for "${existingSeries.name}" to ${seriesMatchItem.sequence} in "${libraryItem.media.title}"`)
+            Logger.info(`[Scanner] quickMatchBookBuildUpdatePayload: Updated series sequence for "${existingSeries.name}" to ${seriesMatchSequence} in "${libraryItem.media.title}"`)
             hasSeriesUpdates = true
           }
         } else {

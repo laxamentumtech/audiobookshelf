@@ -79,6 +79,17 @@ See [install docs](https://audiobookshelf.org/docs/category/installation)
 
 <br />
 
+# AudiobookDB metadata provider
+
+Audiobookshelf includes a native [AudiobookDB](https://audiobookdb.org) metadata provider. Choose it as your library's metadata provider for the match screen and batch quick-match; it is also available as a cover art search source.
+
+- Each AudiobookDB recording (release) of a book is returned as a separate candidate, so when a book has recordings with different narrators, pick the correct recording during manual matching.
+- When an ASIN is available the provider resolves it to the exact recording first; otherwise it falls back to a title and author search.
+- Series positions remain unknown when the provider supplies no position; quick-match stores these as `null` rather than inventing an ordinal such as `0`.
+- Metadata is provided by [AudiobookDB](https://audiobookdb.org). Anonymous access works but is subject to a limited daily request quota. Setting the `AUDIOBOOKDB_API_KEY` environment variable on the server enables an authenticated API quota (not every key grants unlimited access; see the [API docs](https://audiobookdb.org/docs)). Avoid library-wide batch matching without an appropriate quota.
+
+<br />
+
 # Reverse Proxy Set Up
 
 #### Important! Audiobookshelf requires a websocket connection.

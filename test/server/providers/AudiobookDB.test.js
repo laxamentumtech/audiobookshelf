@@ -6,8 +6,8 @@ const { expect } = require('chai')
 const sinon = require('sinon')
 
 // BookDTO shape from GET /books/{id}: genres/tags are {id,title}, releases are
-// BookReleaseRefDTO (no ISBN field). Two released editions of the same book
-// (The Martian).
+// BookReleaseRef entries that carry isbn when the release has one and omit it
+// when blank. Two released editions of the same book (The Martian).
 const bookWithReleases = {
   id: 'WQQDcMBQ3qUT',
   title: 'The Martian',
@@ -25,7 +25,8 @@ const bookWithReleases = {
       publisher: { id: 'pub1', name: 'Podium Publishing' },
       language: { name: 'English' },
       people: [{ role: { name: 'Narrator' }, person: { id: 'n1', name: 'R.C. Bray' } }],
-      external: [{ id: 'e1', itemId: 'B00B5HZGUG', category: { title: 'Audible' } }]
+      external: [{ id: 'e1', itemId: 'B00B5HZGUG', category: { title: 'Audible' } }],
+      isbn: '9781927628591'
     },
     {
       id: 'RAffFyqchypK',
@@ -39,28 +40,6 @@ const bookWithReleases = {
   ]
 }
 
-// Full ReleaseDTO from GET /releases/{id}: the only response shape that
-// carries the ISBN.
-const releaseDto1 = {
-  id: 'dPL9fC7YnK8X',
-  duration: '10:53:35',
-  releaseDate: '2013-03-22T00:00:00Z',
-  isbn: '9780804139030',
-  publisher: { id: 'pub1', name: 'Podium Publishing' },
-  language: { name: 'English' },
-  people: [{ role: { name: 'Narrator' }, person: { id: 'n1', name: 'R.C. Bray' } }],
-  external: [{ id: 'e1', itemId: 'B00B5HZGUG', category: { title: 'Audible' } }]
-}
-const releaseDto2 = {
-  id: 'RAffFyqchypK',
-  duration: '10:59:29',
-  releaseDate: '2014-09-09T00:00:00Z',
-  publisher: { id: 'pub2', name: 'Audible Studios' },
-  language: { name: 'English' },
-  people: [{ role: { name: 'Narrator' }, person: { id: 'n2', name: 'Wil Wheaton' } }],
-  images: [{ id: 'img1', url: 'https://cdn.audiobookdb.org/rel2cover' }]
-}
-
 // Multi-author book: comma-joined in ABS display, structured per-person in the DTO
 const multiAuthorBook = {
   id: 'M2UTHORBOOK1',
@@ -72,7 +51,7 @@ const multiAuthorBook = {
   releases: [{ id: 'relM1', duration: '05:00:00' }]
 }
 
-// Search hits are full documents (people in string form); detail hydration fills releases
+// Search hits are full documents (people in string form); book detail fills releases
 const searchHits = [
   { id: 'WQQDcMBQ3qUT', title: 'The Martian', people: [{ role: { name: 'Author' }, person: { name: 'Andy Weir' } }] }
 ]
@@ -158,21 +137,11 @@ describe('AudiobookDB', () => {
       expect(b.duration).to.equal(659)
     })
 
-    it('takes the ASIN from the release ref and the ISBN only from a fetched ReleaseDTO', () => {
-      const [a] = provider.buildCandidates(bookWithReleases)
+    it('maps ASIN and ISBN from the release ref', () => {
+      const [a, b] = provider.buildCandidates(bookWithReleases)
       expect(a.asin).to.equal('B00B5HZGUG')
-      expect(a.isbn).to.equal(undefined)
-
-      const [withIsbn] = provider.buildCandidates(bookWithReleases, new Map([['dPL9fC7YnK8X', releaseDto1]]))
-      expect(withIsbn.asin).to.equal('B00B5HZGUG')
-      expect(withIsbn.isbn).to.equal('9780804139030')
-    })
-
-    it('falls back to the release ref when a release detail is absent', () => {
-      const [a, b] = provider.buildCandidates(bookWithReleases, new Map([['dPL9fC7YnK8X', releaseDto1]]))
-      expect(a.isbn).to.equal('9780804139030')
-      expect(b.isbn).to.equal(undefined)
-      expect(b.narrator).to.equal('Wil Wheaton')
+      expect(a.isbn).to.equal('9781927628591')
+      expect(b).to.not.have.property('isbn')
     })
 
     it('uses the release cover when present and the book cover otherwise', () => {
@@ -254,11 +223,10 @@ describe('AudiobookDB', () => {
   })
 
   describe('resolveByASIN', () => {
-    it('returns only the matchedReleaseId recording hydrated from its full ReleaseDTO', async () => {
+    it('returns only the matchedReleaseId recording from its release ref', async () => {
       requestStub
         .withArgs(`/audiobooks/external/audible/B00B5HZGUG`, 'GET', null, sinon.match.number)
         .resolves({ ...bookWithReleases, matchedReleaseId })
-      requestStub.withArgs(`/releases/${matchedReleaseId}`, 'GET', null, sinon.match.number).resolves(releaseDto1)
 
       const results = await provider.resolveByASIN('B00B5HZGUG', Date.now() + 10000)
       expect(results).to.have.length(1)
@@ -266,7 +234,8 @@ describe('AudiobookDB', () => {
       expect(results[0].narrator).to.equal('R.C. Bray')
       expect(results[0].id).to.equal('WQQDcMBQ3qUT')
       expect(results[0].asin).to.equal('B00B5HZGUG')
-      expect(results[0].isbn).to.equal('9780804139030')
+      expect(results[0].isbn).to.equal('9781927628591')
+      expect(requestStub.getCalls().map((c) => c.args[0])).to.deep.equal(['/audiobooks/external/audible/B00B5HZGUG'])
     })
 
     it('returns an empty array when matchedReleaseId is absent', async () => {
@@ -290,17 +259,13 @@ describe('AudiobookDB', () => {
       requestStub
         .withArgs(`/audiobooks/external/audible/B00B5HZGUG`, 'GET', null, sinon.match.number)
         .resolves({ ...bookWithReleases, matchedReleaseId })
-      requestStub.withArgs(`/releases/${matchedReleaseId}`, 'GET', null, sinon.match.number).resolves(releaseDto1)
 
       const results = await provider.search('The Martian', 'Andy Weir', 'B00B5HZGUG')
       expect(results).to.have.length(1)
       expect(results[0].releaseId).to.equal(matchedReleaseId)
       expect(results[0].asin).to.equal('B00B5HZGUG')
-      expect(results[0].isbn).to.equal('9780804139030')
-      expect(requestStub.getCalls().map((c) => c.args[0])).to.deep.equal([
-        '/audiobooks/external/audible/B00B5HZGUG',
-        `/releases/${matchedReleaseId}`
-      ])
+      expect(results[0].isbn).to.equal('9781927628591')
+      expect(requestStub.getCalls().map((c) => c.args[0])).to.deep.equal(['/audiobooks/external/audible/B00B5HZGUG'])
     })
 
     it('returns no candidates when the exact ASIN does not resolve (no title fallback)', async () => {
@@ -323,7 +288,6 @@ describe('AudiobookDB', () => {
       requestStub
         .withArgs(`/audiobooks/external/audible/B00B5HZGUG`, 'GET', null, sinon.match.number)
         .resolves({ ...bookWithReleases, matchedReleaseId })
-      requestStub.withArgs(`/releases/${matchedReleaseId}`, 'GET', null, sinon.match.number).resolves(releaseDto1)
 
       const results = await provider.search('', '', 'B00B5HZGUG')
       expect(results).to.have.length(1)
@@ -334,7 +298,6 @@ describe('AudiobookDB', () => {
       requestStub
         .withArgs(`/audiobooks/external/audible/B00B5HZGUG`, 'GET', null, sinon.match.number)
         .resolves({ ...bookWithReleases, matchedReleaseId })
-      requestStub.withArgs(`/releases/${matchedReleaseId}`, 'GET', null, sinon.match.number).resolves(releaseDto1)
 
       const resolved = await provider.search('b00b5hzgug', '')
       expect(resolved).to.have.length(1)
@@ -374,7 +337,6 @@ describe('AudiobookDB', () => {
         { id: foundationBook.id, title: 'Foundation', people: [{ role: { name: 'Author' }, person: { name: 'Isaac Asimov' } }] }
       ])
       requestStub.withArgs(`/books/${foundationBook.id}${includeSuffix}`, 'GET', null, sinon.match.number).resolves(foundationBook)
-      requestStub.withArgs('/releases/relF1', 'GET', null, sinon.match.number).resolves({ ...foundationBook.releases[0], id: 'relF1' })
 
       const results = await provider.search('Foundation', 'Isaac Asimov')
       expect(results).to.have.length(1)
@@ -384,8 +346,7 @@ describe('AudiobookDB', () => {
       expect(requestStub.getCalls().map((c) => c.args[0])).to.deep.equal([
         '/audiobooks/external/audible/FOUNDATION',
         '/search',
-        `/books/${foundationBook.id}${includeSuffix}`,
-        '/releases/relF1'
+        `/books/${foundationBook.id}${includeSuffix}`
       ])
     })
 
@@ -400,117 +361,20 @@ describe('AudiobookDB', () => {
       expect(requestStub.getCalls().map((c) => c.args[0])).to.not.include('/search')
     })
 
-    it('searches by title and hydrates detail for each hit, matching a single author locally', async () => {
+    it('searches by title and hydrates book detail for each hit, matching a single author locally', async () => {
       requestStub.withArgs('/search', 'POST', { q: 'The Martian', type: 'books' }, sinon.match.number).resolves(searchHits)
       requestStub.withArgs(`/books/WQQDcMBQ3qUT${includeSuffix}`, 'GET', null, sinon.match.number).resolves(bookWithReleases)
-      requestStub.withArgs(`/releases/${matchedReleaseId}`, 'GET', null, sinon.match.number).resolves(releaseDto1)
-      requestStub.withArgs('/releases/RAffFyqchypK', 'GET', null, sinon.match.number).resolves(releaseDto2)
 
       const results = await provider.search('The Martian', 'Andy Weir')
       expect(results).to.have.length(2)
       expect(results.map((c) => c.title)).to.deep.equal(['The Martian', 'The Martian'])
       expect(results.map((c) => c.narrator)).to.deep.equal(['R.C. Bray', 'Wil Wheaton'])
-    })
-
-    it('hydrates the release closest to the library item runtime first without reordering candidates', async () => {
-      // releaseIds arrive in the book's release order; with a library
-      // runtime of 658 minutes the 659-minute ref is closer than the
-      // 654-minute one, so its detail request must be issued first. The
-      // candidates stay in the original release order and their identities
-      // are not substituted: the ref-only candidate keeps its ref fields.
-      requestStub.withArgs('/search', 'POST', sinon.match.object, sinon.match.number).resolves(searchHits)
-      requestStub.withArgs(`/books/WQQDcMBQ3qUT${includeSuffix}`, 'GET', null, sinon.match.number).resolves(bookWithReleases)
-      requestStub.withArgs(`/releases/${matchedReleaseId}`, 'GET', null, sinon.match.number).resolves(releaseDto1)
-      requestStub.withArgs('/releases/RAffFyqchypK', 'GET', null, sinon.match.number).resolves(releaseDto2)
-
-      const results = await provider.search('The Martian', 'Andy Weir', null, 10000, { libraryItemDurationMinutes: 658 })
-      expect(results.map((c) => c.releaseId)).to.deep.equal(['dPL9fC7YnK8X', 'RAffFyqchypK'])
-      expect(results.map((c) => c.narrator)).to.deep.equal(['R.C. Bray', 'Wil Wheaton'])
-      // Both details were fetched (order does not change the outcome); the
-      // preferred edition's identity is the release dto's, not the other's.
-      const releaseRequests = requestStub.getCalls().map((c) => c.args[0]).filter((p) => String(p).startsWith('/releases/'))
-      expect(releaseRequests).to.deep.equal(['/releases/RAffFyqchypK', `/releases/${matchedReleaseId}`])
-      expect(results[0].releaseId).to.equal(matchedReleaseId)
-      expect(results[0].narrator).to.equal('R.C. Bray')
-      expect(results[1].releaseId).to.equal('RAffFyqchypK')
-      expect(results[1].narrator).to.equal('Wil Wheaton')
-    })
-
-    it('ranks identified release refs against their own durations when another ref has no id', async () => {
-      const bookWithIdlessRelease = {
-        ...bookWithReleases,
-        releases: [{ duration: '10:59:29' }, ...bookWithReleases.releases]
-      }
-      requestStub.withArgs('/search', 'POST', sinon.match.object, sinon.match.number).resolves(searchHits)
-      requestStub.withArgs(`/books/WQQDcMBQ3qUT${includeSuffix}`, 'GET', null, sinon.match.number).resolves(bookWithIdlessRelease)
-      requestStub.withArgs(`/releases/${matchedReleaseId}`, 'GET', null, sinon.match.number).resolves(releaseDto1)
-      requestStub.withArgs('/releases/RAffFyqchypK', 'GET', null, sinon.match.number).resolves(releaseDto2)
-
-      await provider.search('The Martian', 'Andy Weir', null, 10000, { libraryItemDurationMinutes: 658 })
-
-      const releaseRequests = requestStub.getCalls().map((call) => call.args[0]).filter((path) => String(path).startsWith('/releases/'))
-      expect(releaseRequests).to.deep.equal(['/releases/RAffFyqchypK', `/releases/${matchedReleaseId}`])
-    })
-
-    it('hydrates the release closest to the library item runtime first when the shorter release is closer', async () => {
-      // Reverse of the 658-minute case: with a library runtime of 652
-      // minutes the 654-minute ref is closer (diff 2) than the 659-minute
-      // one (diff 7), so its detail request must be issued first. The
-      // candidates stay in the original release order.
-      requestStub.withArgs('/search', 'POST', sinon.match.object, sinon.match.number).resolves(searchHits)
-      requestStub.withArgs(`/books/WQQDcMBQ3qUT${includeSuffix}`, 'GET', null, sinon.match.number).resolves(bookWithReleases)
-      requestStub.withArgs(`/releases/${matchedReleaseId}`, 'GET', null, sinon.match.number).resolves(releaseDto1)
-      requestStub.withArgs('/releases/RAffFyqchypK', 'GET', null, sinon.match.number).resolves(releaseDto2)
-
-      const results = await provider.search('The Martian', 'Andy Weir', null, 10000, { libraryItemDurationMinutes: 652 })
-      expect(results.map((c) => c.releaseId)).to.deep.equal(['dPL9fC7YnK8X', 'RAffFyqchypK'])
-      expect(results.map((c) => c.narrator)).to.deep.equal(['R.C. Bray', 'Wil Wheaton'])
-      const releaseRequests = requestStub.getCalls().map((c) => c.args[0]).filter((p) => String(p).startsWith('/releases/'))
-      expect(releaseRequests).to.deep.equal([`/releases/${matchedReleaseId}`, '/releases/RAffFyqchypK'])
-      expect(results[0].releaseId).to.equal(matchedReleaseId)
-      expect(results[0].narrator).to.equal('R.C. Bray')
-      expect(results[1].releaseId).to.equal('RAffFyqchypK')
-      expect(results[1].narrator).to.equal('Wil Wheaton')
-    })
-
-    it('preserves the original release order when the library runtime is absent', async () => {
-      requestStub.withArgs('/search', 'POST', sinon.match.object, sinon.match.number).resolves(searchHits)
-      requestStub.withArgs(`/books/WQQDcMBQ3qUT${includeSuffix}`, 'GET', null, sinon.match.number).resolves(bookWithReleases)
-      requestStub.withArgs(`/releases/${matchedReleaseId}`, 'GET', null, sinon.match.number).resolves(releaseDto1)
-      requestStub.withArgs('/releases/RAffFyqchypK', 'GET', null, sinon.match.number).resolves(releaseDto2)
-
-      const results = await provider.search('The Martian', 'Andy Weir')
-      const releaseRequests = requestStub.getCalls().map((c) => c.args[0]).filter((p) => String(p).startsWith('/releases/'))
-      expect(releaseRequests).to.deep.equal([`/releases/${matchedReleaseId}`, '/releases/RAffFyqchypK'])
-    })
-
-    it('fetches the preferred release detail first when the deadline allows only one', async () => {
-      // The deadline allows exactly one sequential detail request: with the
-      // library runtime given, the closest edition gets its detail while
-      // the other falls back to its ref. Without the duration ranking the
-      // first release in order would win the single request instead.
-      const clock = sinon.useFakeTimers({ now: Date.parse('2026-01-01T00:00:00Z') })
-      requestStub.withArgs('/search', 'POST', sinon.match.object, sinon.match.number).resolves(searchHits)
-      requestStub.withArgs(`/books/WQQDcMBQ3qUT${includeSuffix}`, 'GET', null, sinon.match.number).resolves(bookWithReleases)
-      requestStub.withArgs('/releases/RAffFyqchypK', 'GET', null, sinon.match.number).callsFake(() => {
-        clock.tick(25)
-        return Promise.resolve(releaseDto2)
-      })
-      requestStub.withArgs(`/releases/${matchedReleaseId}`, 'GET', null, sinon.match.number).resolves(releaseDto1)
-
-      return provider.search('The Martian', 'Andy Weir', null, 20, { libraryItemDurationMinutes: 659 }).then((results) => {
-        expect(results).to.have.length(2)
-        // The preferred (closest to 659) edition was fetched first, and the
-        // deadline cut off before the second detail: the non-preferred
-        // edition maps from its ref (no identity substitution).
-        const releaseRequests = requestStub.getCalls().map((c) => c.args[0]).filter((p) => String(p).startsWith('/releases/'))
-        expect(releaseRequests).to.deep.equal(['/releases/RAffFyqchypK'])
-        const preferred = results.find((c) => c.releaseId === 'RAffFyqchypK')
-        expect(preferred.narrator).to.equal('Wil Wheaton')
-        const other = results.find((c) => c.releaseId === matchedReleaseId)
-        expect(other.narrator).to.equal('R.C. Bray')
-        expect(other.asin).to.equal('B00B5HZGUG')
-      })
+      expect(results[0].isbn).to.equal('9781927628591')
+      expect(results[1]).to.not.have.property('isbn')
+      expect(requestStub.getCalls().map((c) => c.args[0])).to.deep.equal([
+        '/search',
+        `/books/WQQDcMBQ3qUT${includeSuffix}`
+      ])
     })
 
     it('matches a comma-joined multi-author display string without an exact person filter', async () => {
@@ -566,7 +430,6 @@ describe('AudiobookDB', () => {
         { id: andorraBook.id, title: 'Andorra', people: [{ role: { name: 'Author' }, person: { name: 'Devon C. Ford' } }] }
       ])
       requestStub.withArgs(`/books/${andorraBook.id}${includeSuffix}`, 'GET', null, sinon.match.number).resolves(andorraBook)
-      requestStub.withArgs('/releases/relD1', 'GET', null, sinon.match.number).resolves({ ...andorraBook.releases[0], id: 'relD1' })
 
       const results = await provider.search('Andorra', 'devon c ford')
       expect(results).to.have.length(1)
@@ -719,8 +582,8 @@ describe('AudiobookDB', () => {
     it('serves covers from hits whose stored author is wrong (covers-only keeps them)', async () => {
       // Cover-only lookups fetch images, not metadata: a hit whose stored
       // author does not match the requested author is served with its
-      // actual SearchDocumentBook image and zero /books/ or /releases/
-      // fanout, instead of being rejected like a normal search hit.
+      // actual SearchDocumentBook image and zero /books/ fanout, instead of
+      // being rejected like a normal search hit.
       const hitCover = 'https://cdn.audiobookdb.org/wrongauthork'
       const hits = [
         { id: 'COVERBOOK1', title: 'Cover Book', coverImage: { url: hitCover }, people: [{ role: { name: 'Author' }, person: { name: 'Totally Different' } }] }
@@ -1110,14 +973,11 @@ describe('AudiobookDB loopback transport', () => {
               publisher: { id: 'pub1', name: 'Podium Publishing' },
               language: { name: 'English' },
               people: [{ role: { name: 'Narrator' }, person: { id: 'n1', name: 'R.C. Bray' } }],
-              external: [{ id: 'e1', itemId: 'B00B5HZGUG', category: { title: 'Audible' } }]
+              external: [{ id: 'e1', itemId: 'B00B5HZGUG', category: { title: 'Audible' } }],
+              isbn: '9781927628591'
             }
           ]
         })
-        return
-      }
-      if (req.method === 'GET' && norm === `/api/releases/${matchedReleaseId}`) {
-        send(200, { ...releaseDto1, id: matchedReleaseId })
         return
       }
       // Exact-ASIN endpoint: names the matched release for the known ASIN and
@@ -1150,20 +1010,19 @@ describe('AudiobookDB loopback transport', () => {
     expect(candidate.author).to.equal('Andy Weir')
     expect(candidate.narrator).to.equal('R.C. Bray')
     expect(candidate.asin).to.equal('B00B5HZGUG')
-    expect(candidate.isbn).to.equal('9780804139030')
+    expect(candidate.isbn).to.equal('9781927628591')
     expect(candidate.cover).to.equal(
       'https://cdn.audiobookdb.org/5b9dd618d7526bf4d08384d1506ca36e93515d8154df3f8485c6a93dc10c4045/large.jpg'
     )
+    expect(requests).to.deep.equal(['POST /api/search', 'GET /api/books/LOOPBOOK1'])
   })
 
   it('resolves an explicit ASIN exactly and never runs a title search', async () => {
     const results = await provider.search('The Martian', 'Andy Weir', 'B00B5HZGUG')
     expect(results).to.have.length(1)
     expect(results[0].releaseId).to.equal(matchedReleaseId)
-    expect(requests).to.deep.equal([
-      'GET /api/audiobooks/external/audible/B00B5HZGUG',
-      `GET /api/releases/${matchedReleaseId}`
-    ])
+    expect(results[0].isbn).to.equal('9781927628591')
+    expect(requests).to.deep.equal(['GET /api/audiobooks/external/audible/B00B5HZGUG'])
   })
 
   it('returns no candidates when the explicit ASIN is unknown (no title search)', async () => {

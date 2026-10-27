@@ -889,33 +889,6 @@ describe('search', () => {
       expect(results).to.deep.equal(sameTitleWorks)
     })
 
-    it('passes the library item runtime to the AudiobookDB provider for hydration prioritization', async () => {
-      const libraryItem = { media: { duration: 3600 } } // 60 minutes
-      runSearchStub.resolves([])
-
-      await bookFinder.search(libraryItem, provider, 'The Martian (Unabridged)', 'Kate Reading', null, null, { maxFuzzySearches: 2, quickMatch: true })
-
-      // runSearch(title, author, provider, asin, titleDist, authorDist, coversOnly, deadline, duration)
-      for (const call of bookFinder.runSearch.getCalls()) {
-        expect(call.args[6]).to.equal(false)
-        expect(call.args[8]).to.equal(60)
-      }
-    })
-
-    it('passes the library item runtime to the direct initial AudiobookDB search', async () => {
-      const libraryItem = { media: { duration: 3000 } } // 50 minutes
-      runSearchStub.resolves([])
-
-      // No fallback searches: the initial dispatch alone must carry the
-      // runtime so edition hydration is ranked before any author/title
-      // relaxation.
-      const results = await bookFinder.search(libraryItem, provider, 'Andorra', 'Kate Reading', null, null, { maxFuzzySearches: 0 })
-
-      sinon.assert.callCount(bookFinder.runSearch, 1)
-      const firstCall = bookFinder.runSearch.firstCall.args
-      expect(firstCall[8]).to.equal(50)
-      expect(results).to.deep.equal([])
-    })
   })
 })
 

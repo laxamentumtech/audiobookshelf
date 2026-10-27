@@ -129,7 +129,7 @@ class CoverSearchManager {
     Logger.debug(`[CoverSearchManager] Searching ${providers.length} providers in parallel`)
 
     // Cover-only: AudiobookDB serves covers straight from /search hits and
-    // skips the /books/ and /releases/ detail fanout.
+    // skips the /books/ detail fanout.
     const coverSearchOptions = { coversOnly: true }
 
     // Search all providers in parallel

@@ -178,14 +178,13 @@ class BookFinder {
    * @param {string} asin
    * @param {boolean} coversOnly
    * @param {number|null} deadline
-   * @param {number|null} libraryItemDurationMinutes
    * @returns {Promise<Object[]>}
    */
-  async getAudiobookDBResults(title, author, asin, coversOnly = false, deadline = null, libraryItemDurationMinutes = null) {
+  async getAudiobookDBResults(title, author, asin, coversOnly = false, deadline = null) {
     // Share the caller's operation-wide deadline: only the remaining time
     // is left for this call.
     const timeout = deadline ? Math.max(0, deadline - Date.now()) : this.#providerResponseTimeout
-    const books = await this.audiobookdb.search(title, author, asin, timeout, { coversOnly, libraryItemDurationMinutes })
+    const books = await this.audiobookdb.search(title, author, asin, timeout, { coversOnly })
     if (this.verbose) Logger.debug(`AudiobookDB Search Results: ${books.length || 0}`)
     return books || []
   }
@@ -402,11 +401,11 @@ class BookFinder {
     // Cover lookups need only the cover image: AudiobookDB serves them
     // straight from /search hits without any detail fanout.
     const coversOnly = provider === 'audiobookdb' && !!options.coversOnly
-    // One deadline for the whole AudiobookDB operation (throttle waits,
-    // fallback attempts and detail hydration share it).
+    // One deadline for the whole AudiobookDB operation (throttle waits and
+    // fallback attempts share it).
     const audiobookdbDeadline = provider === 'audiobookdb' ? Date.now() + this.#providerResponseTimeout : null
-    // The library item's runtime, forwarded so AudiobookDB can prioritize
-    // detail hydration toward the edition closest in length.
+    // The library item's runtime, used to rank multi-recording results by
+    // length.
     const libraryItemDurationMinutes = libraryItem?.media?.duration ? libraryItem.media.duration / 60 : null
 
     // Custom providers are assumed to be correct
@@ -429,7 +428,7 @@ class BookFinder {
 
     let actualTitleQuery = title
     let actualAuthorQuery = author
-    books = await this.runSearch(actualTitleQuery, actualAuthorQuery, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly, audiobookdbDeadline, libraryItemDurationMinutes)
+    books = await this.runSearch(actualTitleQuery, actualAuthorQuery, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly, audiobookdbDeadline)
 
     // Audnexus fuzzy-author re-searches are only useful for providers whose
     // backend search does not handle matching; AudiobookDB search already does.
@@ -527,7 +526,7 @@ class BookFinder {
           if (++numFuzzySearches > maxFuzzySearches) break loop_fallback
           actualTitleQuery = titleCandidate
           actualAuthorQuery = authorCandidate
-          books = await this.runSearch(actualTitleQuery, actualAuthorQuery, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly, audiobookdbDeadline, libraryItemDurationMinutes)
+          books = await this.runSearch(actualTitleQuery, actualAuthorQuery, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly, audiobookdbDeadline)
           if (books.length) break loop_fallback
         }
       }
@@ -707,10 +706,9 @@ class BookFinder {
    * @param {number} maxAuthorDistance only used for openlibrary provider
    * @param {boolean} coversOnly only used for the audiobookdb provider
    * @param {number|null} deadline operation-wide deadline for the audiobookdb provider
-   * @param {number|null} libraryItemDurationMinutes library item runtime for the audiobookdb provider
    * @returns {Promise<Object[]>}
    */
-  async runSearch(title, author, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly = false, deadline = null, libraryItemDurationMinutes = null) {
+  async runSearch(title, author, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly = false, deadline = null) {
     Logger.debug(`Book Search: title: "${title}", author: "${author || ''}", provider: ${provider}`)
 
     let books = []
@@ -728,7 +726,7 @@ class BookFinder {
     } else if (provider === 'audiobookcovers') {
       books = await this.getAudiobookCoversResults(title)
     } else if (provider === 'audiobookdb') {
-      books = await this.getAudiobookDBResults(title, author, asin, coversOnly, deadline, libraryItemDurationMinutes)
+      books = await this.getAudiobookDBResults(title, author, asin, coversOnly, deadline)
     } else {
       books = await this.getGoogleBooksResults(title, author)
     }
@@ -744,7 +742,7 @@ class BookFinder {
 
   async findCovers(provider, title, author, options = {}) {
     let searchResults = []
-    // Cover lookups skip detail/ISBN fanout where the provider supports it.
+    // Cover lookups skip detail fanout where the provider supports it.
     const searchOptions = { ...options, coversOnly: true }
 
     if (provider === 'all') {
