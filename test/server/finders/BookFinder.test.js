@@ -695,6 +695,22 @@ describe('search', () => {
       sinon.assert.callCount(bookFinder.runSearch, 1)
     })
 
+    it('keeps an ASIN-shaped title probe hit when the local title is the ASIN itself', async () => {
+      // Item whose stored title is the ASIN (empty asin field): the provider
+      // probes the identifier exactly and returns the recorded title. The
+      // title identity gate must keep that exact match instead of comparing
+      // "The Martian" against "B00B5HZGUG".
+      runSearchStub.resolves([{ id: 'MARTID1', title: 'The Martian', asin: 'B00B5HZGUG', cover }])
+
+      const results = await bookFinder.search(null, provider, 'B00B5HZGUG', '', null, null, {
+        quickMatch: true,
+        maxFuzzySearches: 0
+      })
+
+      expect(results).to.deep.equal([{ id: 'MARTID1', title: 'The Martian', asin: 'B00B5HZGUG', cover }])
+      sinon.assert.callCount(bookFinder.runSearch, 1)
+    })
+
     it('keeps a main-title match recovered from a hyphenated subtitle query', async () => {
       runSearchStub.resolves([])
       runSearchStub.withArgs('the martian', '').resolves(martian)

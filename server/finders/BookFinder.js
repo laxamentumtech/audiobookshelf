@@ -537,10 +537,18 @@ class BookFinder {
     // subtitles on candidates, so unrelated same-prefix works stay rejected.
     // Manual matching returns the candidates for user selection and is left
     // untouched. An explicit ASIN already pins a matched release, so its
-    // exact candidate is not rejected by a stale local title.
+    // exact candidate is not rejected by a stale local title. A successful
+    // ASIN-shaped title probe does the same: the provider resolved the
+    // identifier exactly, and the resolved candidate's ASIN proves the
+    // identity a stale local title cannot.
     if (provider === 'audiobookdb' && options.quickMatch && !explicitAsin && books.length) {
+      const titleAsin = isTitleAsin ? title.toUpperCase() : ''
       const normMainTitle = cleanTitleForCompares(actualTitleQuery, true)
-      books = books.filter((book) => cleanTitleForCompares(book.title, true) === normMainTitle)
+      books = books.filter(
+        (book) =>
+          cleanTitleForCompares(book.title, true) === normMainTitle ||
+          (titleAsin && (book.asin || '').toUpperCase() === titleAsin)
+      )
       if (!books.length) {
         Logger.debug(`[BookFinder] quickMatch title identity gate rejected all AudiobookDB results for "${title}"`)
         return []

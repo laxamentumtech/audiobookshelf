@@ -674,6 +674,12 @@ describe('AudiobookDB', () => {
         expect(provider.bookAuthorsContain(bookWith(['O\'Brien, Patrick']), ['patrick obrien'])).to.equal(true)
       })
 
+      it('keeps non-Latin script names (normalization must not erase them)', () => {
+        expect(provider.bookAuthorsContain(bookWith(['刘慈欣']), ['刘慈欣'])).to.equal(true)
+        expect(provider.bookAuthorsContain(bookWith(['Liú Cíxīn']), ['刘慈欣'])).to.equal(false)
+        expect(provider.bookAuthorsContain(bookWith(['Андрей Платонов']), ['андрей'])).to.equal(true)
+      })
+
       it('rejects unrelated author names', () => {
         expect(provider.bookAuthorsContain(bookWith(['Andy Weir']), ['kate reading'])).to.equal(false)
         expect(provider.bookAuthorsContain(bookWith(['Kate Reading']), ['kate reeding'])).to.equal(false)
