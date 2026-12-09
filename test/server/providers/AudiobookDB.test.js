@@ -284,6 +284,50 @@ describe('AudiobookDB', () => {
     })
   })
 
+  describe('getChaptersByASIN', () => {
+    const release = {
+      id: 'J7kgiQT4TAgh',
+      runtimeLengthSec: 79500,
+      runtimeLengthMs: 79500000,
+      chapterDetail: {
+        chapters: [
+          { title: 'Opening Credits', ordinal: 1, startOffsetMs: 0, lengthMs: 22151 },
+          { title: 'Chapter 1', ordinal: 2, startOffsetMs: 22151, lengthMs: 1036538 }
+        ]
+      }
+    }
+
+    it('maps the matched release chapter detail to the Audnexus shape', async () => {
+      requestStub
+        .withArgs('/audiobooks/external/audible/B0DQLJVB7J', 'GET', null, sinon.match.number)
+        .resolves({ id: 'Pqx9EwmjiPE4', matchedReleaseId: 'J7kgiQT4TAgh' })
+      requestStub.withArgs('/releases/J7kgiQT4TAgh', 'GET', null, sinon.match.number).resolves(release)
+
+      const result = await provider.getChaptersByASIN('B0DQLJVB7J')
+      expect(result).to.deep.equal({
+        asin: 'B0DQLJVB7J',
+        runtimeLengthSec: 79500,
+        runtimeLengthMs: 79500000,
+        chapters: [
+          { title: 'Opening Credits', startOffsetSec: 0, startOffsetMs: 0, lengthMs: 22151 },
+          { title: 'Chapter 1', startOffsetSec: 22.151, startOffsetMs: 22151, lengthMs: 1036538 }
+        ]
+      })
+      expect(requestStub.getCalls().map((c) => c.args[0])).to.deep.equal(['/audiobooks/external/audible/B0DQLJVB7J', '/releases/J7kgiQT4TAgh'])
+    })
+
+    it('returns null when the ASIN has no matched release', async () => {
+      requestStub.resolves(null)
+      expect(await provider.getChaptersByASIN('B0DQLJVB7J')).to.equal(null)
+    })
+
+    it('returns null when the matched release has no chapters', async () => {
+      requestStub.withArgs('/audiobooks/external/audible/B0DQLJVB7J', 'GET', null, sinon.match.number).resolves({ matchedReleaseId: 'J7kgiQT4TAgh' })
+      requestStub.withArgs('/releases/J7kgiQT4TAgh', 'GET', null, sinon.match.number).resolves({ id: 'J7kgiQT4TAgh' })
+      expect(await provider.getChaptersByASIN('B0DQLJVB7J')).to.equal(null)
+    })
+  })
+
   describe('search', () => {
     it('prefers exact ASIN resolution over title search', async () => {
       requestStub

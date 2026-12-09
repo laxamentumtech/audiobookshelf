@@ -203,10 +203,11 @@ class SearchController {
       const query = req.query
       const asin = getQueryParamAsString(query, 'asin', '', true)
       const region = getQueryParamAsString(query, 'region', 'us').toLowerCase()
+      const provider = getQueryParamAsString(query, 'provider', '')
 
       if (!isValidASIN(asin.toUpperCase())) throw new ValidationError('asin', 'is invalid')
 
-      const chapterData = await BookFinder.findChapters(asin, region)
+      const chapterData = await BookFinder.findChapters(asin, region, provider)
       if (!chapterData) {
         return res.json({ error: 'Chapters not found', stringKey: 'MessageChaptersNotFound' })
       }

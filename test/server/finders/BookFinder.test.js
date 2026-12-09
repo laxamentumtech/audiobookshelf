@@ -966,3 +966,48 @@ describe('findCovers audiobookdb loopback', () => {
     expect(requests).to.deep.equal(['POST /api/search'])
   })
 })
+
+describe('BookFinder.findChapters', () => {
+  let audiobookDBStub
+  let audnexusStub
+
+  beforeEach(() => {
+    audiobookDBStub = sinon.stub(bookFinder.audiobookdb, 'getChaptersByASIN')
+    audnexusStub = sinon.stub(bookFinder.audnexus, 'getChaptersByASIN')
+  })
+
+  afterEach(() => {
+    sinon.restore()
+  })
+
+  it('prefers AudiobookDB chapters for the audiobookdb provider', async () => {
+    audiobookDBStub.resolves({ asin: 'B0DQLJVB7J', runtimeLengthSec: 79500, runtimeLengthMs: 79500000, chapters: [{ title: 'Opening Credits' }] })
+    const result = await bookFinder.findChapters('B0DQLJVB7J', 'us', 'audiobookdb')
+    expect(result).to.deep.equal({ asin: 'B0DQLJVB7J', runtimeLengthSec: 79500, runtimeLengthMs: 79500000, chapters: [{ title: 'Opening Credits' }] })
+    sinon.assert.calledOnceWithExactly(audiobookDBStub, 'B0DQLJVB7J')
+    sinon.assert.notCalled(audnexusStub)
+  })
+
+  it('falls back to Audnexus when AudiobookDB has no chapters', async () => {
+    audiobookDBStub.resolves(null)
+    audnexusStub.resolves({ asin: 'B0DQLJVB7J', chapters: [] })
+    const result = await bookFinder.findChapters('B0DQLJVB7J', 'us', 'audiobookdb')
+    expect(result).to.deep.equal({ asin: 'B0DQLJVB7J', chapters: [] })
+    sinon.assert.calledOnce(audnexusStub)
+  })
+
+  it('falls back to Audnexus when AudiobookDB fails', async () => {
+    audiobookDBStub.rejects(new Error('audiobookdb_key_required'))
+    audnexusStub.resolves({ asin: 'B0DQLJVB7J', chapters: [] })
+    const result = await bookFinder.findChapters('B0DQLJVB7J', 'us', 'audiobookdb')
+    expect(result).to.deep.equal({ asin: 'B0DQLJVB7J', chapters: [] })
+    sinon.assert.calledOnce(audnexusStub)
+  })
+
+  it('uses Audnexus when the provider is not AudiobookDB', async () => {
+    audnexusStub.resolves({ asin: 'B0DQLJVB7J', chapters: [] })
+    await bookFinder.findChapters('B0DQLJVB7J', 'us', 'audible')
+    sinon.assert.notCalled(audiobookDBStub)
+    sinon.assert.calledOnce(audnexusStub)
+  })
+})

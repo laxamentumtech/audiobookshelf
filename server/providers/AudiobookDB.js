@@ -336,6 +336,41 @@ class AudiobookDB {
   }
 
   /**
+   * Get chapters for an ASIN from its matched AudiobookDB release.
+   *
+   * The exact-ASIN endpoint resolves the matched release; the release detail
+   * carries chapterDetail with millisecond offsets. Returns the same shape as
+   * the Audnexus chapter response so the client can apply either source.
+   *
+   * @param {string} asin
+   * @param {number} [deadline] - absolute Date.now() millisecond deadline
+   * @returns {Promise<{asin: string, runtimeLengthSec: number, runtimeLengthMs: number, chapters: Object[]}|null>}
+   */
+  async getChaptersByASIN(asin, deadline = Date.now() + this.#responseTimeout) {
+    const match = await this._request(`/audiobooks/external/audible/${encodeURIComponent(asin)}`, 'GET', null, deadline, true)
+    const releaseId = match?.matchedReleaseId
+    if (!releaseId) return null
+    const release = await this._request(`/releases/${encodeURIComponent(releaseId)}`, 'GET', null, deadline, true)
+    const chapters = release?.chapterDetail?.chapters
+    if (!Array.isArray(chapters)) return null
+    const mappedChapters = chapters
+      .filter((chapter) => typeof chapter.title === 'string' && Number.isFinite(chapter.startOffsetMs) && Number.isFinite(chapter.lengthMs))
+      .map((chapter) => ({
+        title: chapter.title,
+        startOffsetSec: chapter.startOffsetMs / 1000,
+        startOffsetMs: chapter.startOffsetMs,
+        lengthMs: chapter.lengthMs
+      }))
+    if (!mappedChapters.length) return null
+    return {
+      asin: asin.toUpperCase(),
+      runtimeLengthSec: release.runtimeLengthSec,
+      runtimeLengthMs: release.runtimeLengthMs,
+      chapters: mappedChapters
+    }
+  }
+
+  /**
    * Search for books.
    *
    * A separately supplied ASIN is an explicit identifier signal: it is

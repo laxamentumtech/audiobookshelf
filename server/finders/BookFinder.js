@@ -784,7 +784,14 @@ class BookFinder {
     return [...new Set(covers)]
   }
 
-  findChapters(asin, region) {
+  async findChapters(asin, region, provider) {
+    if (provider === 'audiobookdb') {
+      const chapters = await this.audiobookdb.getChaptersByASIN(asin).catch((error) => {
+        Logger.error(`[BookFinder] AudiobookDB chapter lookup failed: ${error.message}`)
+        return null
+      })
+      if (chapters) return chapters
+    }
     return this.audnexus.getChaptersByASIN(asin, region)
   }
 }
