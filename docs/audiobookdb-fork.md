@@ -1,6 +1,6 @@
 # AudiobookDB fork setup
 
-This experimental fork adds an opt-in AudiobookDB integration to the Audiobookshelf 2.37.1 server. The fork image builds and serves the React client from a separate checkout. The server repository also contains the legacy Vue client, which this image does not serve.
+This experimental fork adds an opt-in AudiobookDB integration to the Audiobookshelf 2.38.0 server. The fork image builds and serves the React client from a separate checkout. The server repository also contains the legacy Vue client, which this image does not serve.
 
 **Back up your data and test on a copy before using this fork with an existing library.**
 
@@ -8,7 +8,7 @@ This experimental fork adds an opt-in AudiobookDB integration to the Audiobooksh
 
 - Docker with BuildKit enabled and network access for the image build.
 - Git checkouts of the [server fork](https://github.com/laxamentumtech/audiobookshelf) and [React client fork](https://github.com/laxamentumtech/audiobookshelf-client-react), both on `experimental/audiobookdb`.
-- An AudiobookDB account API key. The server needs `AUDIOBOOKDB_API_KEY` for AudiobookDB features. An account key also raises the quota.
+- An AudiobookDB account API key. The server needs `AUDIOBOOKDB_API_KEY` for AudiobookDB features. A standard key has a higher request rate but a lower default daily budget than anonymous access. See the current [API access tiers](https://audiobookdb.org/docs#api-access-tiers).
 - Directories for configuration, metadata and your media. Replace every `/path/to/...` placeholder below with a path on your system.
 
 Keep your API key out of commits, logs and public reports.
@@ -58,7 +58,7 @@ docker run -d \
 
 Add any other media volumes you need. Choose the container's media path, such as `/media`, when you configure a library.
 
-The image listens on port 3333. Open `http://localhost:3333` on the machine running Docker, or use the base path configured in the server settings. The client follows the configured base path at runtime. Use `-p` to map a different host port if needed.
+The image listens on port 3333. Open `http://localhost:3333` on the machine running Docker. For a subfolder, set `ROUTER_BASE_PATH` in the server environment. It defaults to `/audiobookshelf`. The React client rewrites its built assets at startup to use the configured base path. Use `-p` to map a different host port if needed.
 
 ## Match your first books
 
@@ -72,11 +72,11 @@ A durable match job saves progress as it runs. If the quota is reached, the task
 
 ## Check for metadata updates
 
-The refresh controls appear for administrators when the server enables AudiobookDB refresh. To check a linked book, open its editor and save any pending changes. Select **Check for AudiobookDB updates** beside the AudiobookDB attribution. The same action is available in the selected-books menu and in a library's settings menu.
+The React client includes experimental refresh controls for administrators. They require server support and appear when the server enables AudiobookDB refresh. To check a linked book, open its editor and save any pending changes. Select **Check for AudiobookDB updates** beside the AudiobookDB attribution. The same action is available in the selected-books menu and in a library's settings menu.
 
-A check reports coverage and proposals without changing metadata. In durable mode, open a proposal in the **AudiobookDB update inbox**. Compare the local and proposed values, select fields, and choose **Fill empty**, **Replace selected** or **Keep local**. Applying an approved change is a separate step. Preview mode shows temporary, read-only results.
+The interface is designed to report coverage and proposals without changing metadata. Where the server supports durable mode, the **AudiobookDB update inbox** offers controls to compare values, select fields, and choose **Fill empty**, **Replace selected** or **Keep local**. Applying an approved change is a separate step. Preview mode is intended to show temporary, read-only results.
 
-In durable mode, the library schedule settings also offer a report-only refresh schedule. Scheduled checks do not apply changes automatically.
+The library schedule settings also offer a report-only refresh schedule where the server supports durable mode. Scheduled checks are not intended to apply changes automatically.
 
 ## Limits
 

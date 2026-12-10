@@ -1,6 +1,6 @@
 # AudiobookDB fork roadmap
 
-This experimental fork combines the Audiobookshelf 2.37.1 server with the React client. It adds an opt-in AudiobookDB integration. The server repository still contains the legacy Vue client, but the fork image serves React from the client fork.
+This experimental fork combines the Audiobookshelf 2.38.0 server with the React client. It adds an opt-in AudiobookDB integration. The server repository still contains the legacy Vue client, but the fork image serves React from the client fork.
 
 Back up your data and test on a copy. See the [setup guide](audiobookdb-fork.md) for build and matching instructions.
 
@@ -10,7 +10,7 @@ Back up your data and test on a copy. See the [setup guide](audiobookdb-fork.md)
 - Chapter lookup.
 - Durable identity storage for AudiobookDB releases, people and series.
 - Author matching, series authority and series descriptions.
-- Metadata update checks with a review/refresh workflow.
+- An experimental metadata refresh interface that requires server support.
 - AudiobookDB attribution and durable match jobs.
 
 AudiobookDB is opt-in. The fork leaves Audnexus behavior unchanged.
@@ -19,7 +19,7 @@ AudiobookDB is opt-in. The fork leaves Audnexus behavior unchanged.
 
 | Work | Status |
 | --- | --- |
-| Fork integration on Audiobookshelf 2.37.1 | Experimental |
+| Fork integration on Audiobookshelf 2.38.0 | Experimental |
 | Upstream book metadata search | Open in [PR #5682](https://github.com/advplyr/audiobookshelf/pull/5682) |
 | Remaining upstream slices | Planned in the order below |
 | Port to v3 | Planned when v3 is usable |
@@ -42,11 +42,11 @@ Each slice is intended to stand on its own and remain opt-in. Each will land aft
 
 ## v3 plan
 
-The fork tracks Audiobookshelf 2.37.1 for now. Work on the v2 fork does not wait for v3. We will port the integration when v3 is usable.
+The fork tracks Audiobookshelf 2.38.0 for now. Work on the v2 fork does not wait for v3. We will port the integration when v3 is usable.
 
 ## Testing and help
 
-Test with a copy of your data and a valid AudiobookDB API key. Try a manual match before a selected-book or library-wide match. Check author and series matching, chapter lookup, and the update review workflow where relevant. The [setup guide](audiobookdb-fork.md) covers the build and first-run steps.
+Test with a copy of your data and a valid AudiobookDB API key. Try a manual match before a selected-book or library-wide match. Check author and series matching and chapter lookup. The update review interface is experimental and requires server support. The [setup guide](audiobookdb-fork.md) covers the build and first-run steps.
 
 Please report problems on the [fork issue tracker](https://github.com/laxamentumtech/audiobookshelf/issues). Include the fork versions, steps to reproduce, what you expected and what happened. Remove API keys, private addresses, local paths and library details from reports and logs.
 

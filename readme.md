@@ -1,7 +1,7 @@
 > [!WARNING]
-> This is an experimental Audiobookshelf fork based on the 2.37.1 server. Back up your data and test on a copy before using it with an existing library.
+> This is an experimental Audiobookshelf fork based on the 2.38.0 server. Back up your data and test on a copy before using it with an existing library.
 >
-> The fork serves a React client and adds an opt-in AudiobookDB integration. It includes book and author matching, chapter lookup, series metadata, durable provider identities and match jobs, and metadata update checks with a review/refresh workflow.
+> The fork serves a React client and adds an opt-in AudiobookDB integration. It includes book and author matching, chapter lookup, series metadata, durable provider identities and match jobs. The client also has experimental refresh controls that require server support.
 >
 > The integration is experimental. Upstream [PR #5682](https://github.com/advplyr/audiobookshelf/pull/5682) covers book metadata search only. The remaining work is planned as separate opt-in PRs.
 >
@@ -96,7 +96,7 @@ See [install docs](https://audiobookshelf.org/docs/category/installation)
 
 #### Important! Audiobookshelf requires a websocket connection.
 
-#### Note: Using a subfolder is supported with no additional changes but the path must be `/audiobookshelf` (this is not changeable). See [discussion](https://github.com/advplyr/audiobookshelf/discussions/3535)
+#### Note: The subfolder path defaults to `/audiobookshelf`. Set `ROUTER_BASE_PATH` to change it. The React client rewrites its built assets at startup to use the configured path. See [discussion](https://github.com/advplyr/audiobookshelf/discussions/3535)
 
 See [reverse proxy docs](https://audiobookshelf.org/docs/category/reverse-proxy)
 
