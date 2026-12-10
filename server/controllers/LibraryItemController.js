@@ -14,6 +14,7 @@ const { getAudioMimeTypeFromExtname, encodeUriPath } = require('../utils/fileUti
 const LibraryItemScanner = require('../scanner/LibraryItemScanner')
 const AudioFileScanner = require('../scanner/AudioFileScanner')
 const Scanner = require('../scanner/Scanner')
+const AudiobookDB = require('../providers/AudiobookDB')
 
 const RssFeedManager = require('../managers/RssFeedManager')
 const CacheManager = require('../managers/CacheManager')
@@ -93,6 +94,11 @@ class LibraryItemController {
         if (this.podcastManager.currentDownload?.libraryItemId === req.libraryItem.id) {
           item.episodesDownloading = [this.podcastManager.currentDownload.toJSONForClient()]
         }
+      }
+
+      if (req.libraryItem.isBook) {
+        const audiobookDBReleaseId = await Database.providerLibraryItemIdentityModel.getExternalId(req.libraryItem.id, 'audiobookdb')
+        if (audiobookDBReleaseId) item.media.audiobookdbReleaseId = audiobookDBReleaseId
       }
 
       return res.json(item)
@@ -264,6 +270,17 @@ class LibraryItemController {
         })
         hasUpdates = true
       }
+    }
+
+    // Provider identity is provenance: persist it even when the metadata
+    // payload is identical, and report the apply as updated when it changes.
+    if (req.libraryItem.isBook && mediaPayload.providerIdentity !== undefined) {
+      const { provider, externalId } = mediaPayload.providerIdentity || {}
+      if (provider !== 'audiobookdb' || !AudiobookDB.isValidReleaseId(externalId)) {
+        return res.status(400).json({ error: 'Invalid provider identity' })
+      }
+      const identityStored = await Database.providerLibraryItemIdentityModel.upsertIdentity(req.libraryItem.id, provider, externalId)
+      if (identityStored) hasUpdates = true
     }
 
     if (hasUpdates) {

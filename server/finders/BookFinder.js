@@ -792,7 +792,9 @@ class BookFinder {
       })
       if (chapters) return chapters
     }
-    return this.audnexus.getChaptersByASIN(asin, region)
+    const chapters = await this.audnexus.getChaptersByASIN(asin, region)
+    if (chapters) chapters.source = chapters.source || 'audnexus'
+    return chapters
   }
 }
 module.exports = new BookFinder()

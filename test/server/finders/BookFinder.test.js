@@ -992,7 +992,7 @@ describe('BookFinder.findChapters', () => {
     audiobookDBStub.resolves(null)
     audnexusStub.resolves({ asin: 'B0DQLJVB7J', chapters: [] })
     const result = await bookFinder.findChapters('B0DQLJVB7J', 'us', 'audiobookdb')
-    expect(result).to.deep.equal({ asin: 'B0DQLJVB7J', chapters: [] })
+    expect(result).to.deep.equal({ asin: 'B0DQLJVB7J', source: 'audnexus', chapters: [] })
     sinon.assert.calledOnce(audnexusStub)
   })
 
@@ -1000,7 +1000,7 @@ describe('BookFinder.findChapters', () => {
     audiobookDBStub.rejects(new Error('audiobookdb_key_required'))
     audnexusStub.resolves({ asin: 'B0DQLJVB7J', chapters: [] })
     const result = await bookFinder.findChapters('B0DQLJVB7J', 'us', 'audiobookdb')
-    expect(result).to.deep.equal({ asin: 'B0DQLJVB7J', chapters: [] })
+    expect(result).to.deep.equal({ asin: 'B0DQLJVB7J', source: 'audnexus', chapters: [] })
     sinon.assert.calledOnce(audnexusStub)
   })
 

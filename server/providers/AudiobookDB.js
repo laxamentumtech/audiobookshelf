@@ -133,6 +133,10 @@ class AudiobookDB {
     }
   }
 
+  static isValidReleaseId(id) {
+    return AudiobookDB.isValidPersonId(id)
+  }
+
   /**
    * Convert a duration string (HH:MM:SS / MM:SS) to whole minutes. The API
    * only emits HH:MM:SS; MM:SS is tolerated for robustness.
@@ -366,6 +370,7 @@ class AudiobookDB {
       asin: asin.toUpperCase(),
       runtimeLengthSec: release.runtimeLengthSec,
       runtimeLengthMs: release.runtimeLengthMs,
+      source: 'audiobookdb',
       chapters: mappedChapters
     }
   }

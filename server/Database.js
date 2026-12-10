@@ -67,6 +67,11 @@ class Database {
     return this.models.author
   }
 
+  /** @type {typeof import('./models/ProviderLibraryItemIdentity')} */
+  get providerLibraryItemIdentityModel() {
+    return this.models.providerLibraryItemIdentity
+  }
+
   /** @type {typeof import('./models/Series')} */
   get seriesModel() {
     return this.models.series
@@ -328,6 +333,7 @@ class Database {
     require('./models/Series').init(this.sequelize)
     require('./models/BookSeries').init(this.sequelize)
     require('./models/Author').init(this.sequelize)
+    require('./models/ProviderLibraryItemIdentity').init(this.sequelize)
     require('./models/BookAuthor').init(this.sequelize)
     require('./models/Collection').init(this.sequelize)
     require('./models/CollectionBook').init(this.sequelize)

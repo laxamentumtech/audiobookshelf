@@ -8,6 +8,7 @@ const { findMatchingEpisodesInFeed, getPodcastFeed } = require('../utils/podcast
 
 const BookFinder = require('../finders/BookFinder')
 const PodcastFinder = require('../finders/PodcastFinder')
+const AudiobookDB = require('../providers/AudiobookDB')
 const LibraryScan = require('./LibraryScan')
 const LibraryScanner = require('./LibraryScanner')
 const CoverManager = require('../managers/CoverManager')
@@ -47,6 +48,7 @@ class Scanner {
 
     let updatePayload = {}
     let hasUpdated = false
+    let releaseIdentityStored = false
 
     if (libraryItem.isBook) {
       const searchISBN = options.isbn || libraryItem.media.isbn
@@ -59,6 +61,16 @@ class Scanner {
         }
       }
       const matchData = results[0]
+
+      // A selected AudiobookDB candidate names its release. Persist that
+      // durable identifier even when every metadata field already matches.
+      if (provider === 'audiobookdb' && matchData.releaseId) {
+        if (AudiobookDB.isValidReleaseId(matchData.releaseId)) {
+          releaseIdentityStored = await Database.providerLibraryItemIdentityModel.upsertIdentity(libraryItem.id, 'audiobookdb', matchData.releaseId)
+        } else {
+          Logger.warn(`[Scanner] Ignoring invalid AudiobookDB release id "${matchData.releaseId}" for "${libraryItem.media.title}"`)
+        }
+      }
 
       // Update cover if not set OR overrideCover flag
       if (matchData.cover && (!libraryItem.media.coverPath || options.overrideCover)) {
@@ -103,6 +115,8 @@ class Scanner {
 
       updatePayload = this.quickMatchPodcastBuildUpdatePayload(libraryItem, matchData, options)
     }
+
+    if (releaseIdentityStored) hasUpdated = true
 
     if (Object.keys(updatePayload).length) {
       Logger.debug('[Scanner] Updating details with payload', updatePayload)

@@ -308,6 +308,7 @@ describe('AudiobookDB', () => {
         asin: 'B0DQLJVB7J',
         runtimeLengthSec: 79500,
         runtimeLengthMs: 79500000,
+        source: 'audiobookdb',
         chapters: [
           { title: 'Opening Credits', startOffsetSec: 0, startOffsetMs: 0, lengthMs: 22151 },
           { title: 'Chapter 1', startOffsetSec: 22.151, startOffsetMs: 22151, lengthMs: 1036538 }
