@@ -1,3 +1,12 @@
+> [!WARNING]
+> This is an experimental Audiobookshelf fork based on the 2.37.1 server. Back up your data and test on a copy before using it with an existing library.
+>
+> The fork serves a React client and adds an opt-in AudiobookDB integration. It includes book and author matching, chapter lookup, series metadata, durable provider identities and match jobs, and metadata update checks with a review/refresh workflow.
+>
+> The integration is experimental. Upstream [PR #5682](https://github.com/advplyr/audiobookshelf/pull/5682) covers book metadata search only. The remaining work is planned as separate opt-in PRs.
+>
+> See the [roadmap](docs/audiobookdb-roadmap.md) and [setup guide](docs/audiobookdb-fork.md).
+
 <br />
 <div align="center">
    <img alt="Audiobookshelf Banner" src="https://github.com/advplyr/audiobookshelf/raw/master/images/banner.svg" width="600">
