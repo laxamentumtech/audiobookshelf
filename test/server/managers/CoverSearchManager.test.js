@@ -18,6 +18,7 @@ describe('CoverSearchManager (AudiobookDB loopback transport)', () => {
   let onResult
   let onComplete
   let onError
+  let savedApiKey
   const savedBaseUrl = BookFinder.audiobookdb.baseUrl
   // A bare storage key plus the full-resolution sourceUrl, as the API
   // returns it: the manager must stream the full-size original, not a
@@ -26,6 +27,8 @@ describe('CoverSearchManager (AudiobookDB loopback transport)', () => {
   const coverUrl = `${coverKey}/source.jpg:book`
 
   beforeEach(async () => {
+    savedApiKey = process.env.AUDIOBOOKDB_API_KEY
+    process.env.AUDIOBOOKDB_API_KEY = 'test-loopback-key'
     requests = []
     onResult = sinon.spy()
     onComplete = sinon.spy()
@@ -75,6 +78,8 @@ describe('CoverSearchManager (AudiobookDB loopback transport)', () => {
   afterEach(async () => {
     if (server) await new Promise((resolve) => server.close(resolve))
     BookFinder.audiobookdb.baseUrl = savedBaseUrl
+    if (savedApiKey === undefined) delete process.env.AUDIOBOOKDB_API_KEY
+    else process.env.AUDIOBOOKDB_API_KEY = savedApiKey
   })
 
   it('streams the cover from a /search hit without detail fanout, keeping a wrong-author hit', async () => {

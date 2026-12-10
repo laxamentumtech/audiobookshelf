@@ -5,7 +5,7 @@
         <p class="text-3xl text-white truncate">{{ title }}</p>
       </div>
     </template>
-    <div v-if="author" class="p-4 w-full text-sm py-6 rounded-lg bg-bg shadow-lg border border-black-300 relative overflow-hidden" style="min-height: 400px; max-height: 80vh">
+    <div v-if="author" class="p-4 w-full text-sm py-6 rounded-lg bg-bg shadow-lg border border-black-300 relative overflow-y-auto" style="min-height: 400px; max-height: 80vh">
       <div class="flex">
         <div class="w-40 p-2">
           <div class="w-full h-45 relative">
@@ -34,6 +34,16 @@
               <ui-textarea-with-label v-model="authorCopy.description" :disabled="processing" :label="$strings.LabelDescription" :rows="8" />
             </div>
 
+            <div class="flex flex-wrap items-end gap-2 p-2">
+              <div class="w-44 max-w-full">
+                <ui-dropdown v-model="matchProvider" :items="matchProviders" :label="$strings.LabelProvider" :disabled="processing" small />
+              </div>
+              <div v-if="matchProvider === 'audiobookdb'" class="grow min-w-40">
+                <ui-text-input-with-label v-model="matchPersonId" :label="$strings.LabelAudiobookDBPersonId" :placeholder="linkedPersonId || $strings.LabelAudiobookDBPersonId" :disabled="processing" autocomplete="off" />
+              </div>
+            </div>
+            <widgets-audiobookdb-attribution v-if="matchProvider === 'audiobookdb'" class="px-2 pb-2" />
+
             <div class="flex pt-2 px-2">
               <ui-btn v-if="userCanDelete" small color="bg-error" type="button" @click.stop="removeClick">{{ $strings.ButtonRemove }}</ui-btn>
               <div class="grow" />
@@ -58,6 +68,13 @@ export default {
         description: ''
       },
       imageUrl: '',
+      matchProvider: 'audnexus',
+      matchProviders: [
+        { value: 'audnexus', text: 'Audnexus' },
+        { value: 'audiobookdb', text: 'AudiobookDB' }
+      ],
+      matchPersonId: '',
+      linkedPersonId: '',
       processing: false
     }
   },
@@ -103,6 +120,8 @@ export default {
   methods: {
     init() {
       this.imageUrl = ''
+      this.matchPersonId = ''
+      this.linkedPersonId = this.author.audiobookDBPersonId || ''
       this.authorCopy = {
         ...this.author
       }
@@ -208,41 +227,50 @@ export default {
         })
     },
     async searchAuthor() {
-      if (!this.authorCopy.name && !this.authorCopy.asin) {
+      const useAudiobookDB = this.matchProvider === 'audiobookdb'
+      const name = this.authorCopy.name?.trim()
+      const personId = this.matchPersonId.trim()
+      if (this.processing) return
+      if (!name && !(useAudiobookDB ? personId || this.linkedPersonId : this.authorCopy.asin)) {
         this.$toast.error(this.$strings.ToastNameRequired)
         return
       }
-      this.processing = true
 
-      const payload = {}
-      if (this.authorCopy.asin) payload.asin = this.authorCopy.asin
-      else payload.q = this.authorCopy.name
-
-      payload.region = 'us'
-      if (this.libraryProvider.startsWith('audible.')) {
-        payload.region = this.libraryProvider.split('.').pop() || 'us'
-      }
-
-      var response = await this.$axios.$post(`/api/authors/${this.authorId}/match`, payload).catch((error) => {
-        console.error('Failed', error)
-        return null
-      })
-      if (!response) {
-        this.$toast.error(this.$strings.ToastAuthorSearchNotFound)
-      } else if (response.updated) {
-        if (response.author.imagePath) {
-          this.$toast.success(this.$strings.ToastAuthorUpdateSuccess)
-        } else {
-          this.$toast.success(this.$strings.ToastAuthorUpdateSuccessNoImageFound)
-        }
-
-        this.authorCopy = {
-          ...response.author
-        }
+      const payload = { provider: this.matchProvider }
+      if (useAudiobookDB) {
+        if (personId) payload.personId = personId
+        else if (name) payload.q = name
       } else {
-        this.$toast.info(this.$strings.ToastNoUpdatesNecessary)
+        if (this.authorCopy.asin) payload.asin = this.authorCopy.asin
+        else payload.q = name
+        payload.region = this.libraryProvider.startsWith('audible.') ? this.libraryProvider.split('.').pop() || 'us' : 'us'
       }
-      this.processing = false
+
+      this.processing = true
+      try {
+        const response = await this.$axios.$post(`/api/authors/${this.authorId}/match`, payload)
+        if (useAudiobookDB) {
+          this.linkedPersonId = response.author.audiobookDBPersonId || ''
+          this.matchPersonId = ''
+        }
+        if (!response.updated) {
+          this.$toast.info(this.$strings.ToastNoUpdatesNecessary)
+          return
+        }
+
+        this.$toast.success(response.author.imagePath ? this.$strings.ToastAuthorUpdateSuccess : this.$strings.ToastAuthorUpdateSuccessNoImageFound)
+        if (useAudiobookDB) {
+          const { name, asin } = this.authorCopy
+          this.authorCopy = { ...response.author, name, asin: asin === this.author.asin ? response.author.asin : asin }
+        } else {
+          this.authorCopy = { ...response.author }
+        }
+      } catch (error) {
+        const response = error.response
+        this.$toast.error(response?.data?.error || (response?.status === 404 ? this.$strings.ToastAuthorSearchNotFound : this.$strings.ToastFailedToUpdate))
+      } finally {
+        this.processing = false
+      }
     }
   },
   mounted() {},

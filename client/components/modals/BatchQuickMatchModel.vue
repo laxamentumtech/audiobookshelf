@@ -13,6 +13,7 @@
             <p class="pr-4">{{ $strings.LabelProvider }}</p>
             <ui-dropdown v-model="options.provider" :items="providers" small />
           </div>
+          <widgets-audiobookdb-attribution v-if="options.provider === 'audiobookdb'" class="px-8 py-2" />
           <p class="text-base px-8 py-2">{{ $strings.MessageBatchQuickMatchDescription }}</p>
           <div class="flex px-8 items-end py-2">
             <ui-toggle-switch v-model="options.overrideCover" />
@@ -110,6 +111,7 @@ export default {
       if (!this.selectedBookIds.length) return
       if (this.processing) return
 
+      const submittedCount = this.selectedBookIds.length
       this.processing = true
       this.$store.commit('setProcessingBatch', true)
       this.$axios
@@ -118,10 +120,11 @@ export default {
           libraryItemIds: this.selectedBookIds
         })
         .then(() => {
-          this.$toast.info(this.$getString('ToastBatchQuickMatchStarted', [this.selectedBookIds.length]))
+          this.$toast.info(this.$getString('ToastBatchQuickMatchStarted', [submittedCount]))
         })
         .catch((error) => {
-          this.$toast.error(this.$strings.ToastBatchQuickMatchFailed)
+          const data = error.response?.data
+          this.$toast.error(typeof data?.error === 'string' ? data.error : typeof data === 'string' ? data : this.$strings.ToastBatchQuickMatchFailed)
           console.error('Failed to batch quick match', error)
         })
         .finally(() => {

@@ -16,6 +16,7 @@ const naturalSort = createNewSortInstance({
 
 const LibraryScanner = require('../scanner/LibraryScanner')
 const Scanner = require('../scanner/Scanner')
+const AudiobookDBMatchManager = require('../managers/AudiobookDBMatchManager')
 const Database = require('../Database')
 const Watcher = require('../Watcher')
 const RssFeedManager = require('../managers/RssFeedManager')
@@ -1253,8 +1254,34 @@ class LibraryController {
       Logger.error(`[LibraryController] Non-root user "${req.user.username}" attempted to match library items`)
       return res.sendStatus(403)
     }
-    Scanner.matchLibraryItems(this, req.library)
-    res.sendStatus(200)
+    if (req.library.provider !== 'audiobookdb') {
+      Scanner.matchLibraryItems(this, req.library)
+      return res.sendStatus(200)
+    }
+    const { id, name, mediaType, settings } = req.library
+    if (mediaType !== 'book') return res.sendStatus(400)
+    const skipAsin = settings.skipMatchingMediaWithAsin
+    const skipIsbn = settings.skipMatchingMediaWithIsbn
+    const items = await Database.libraryItemModel.findAll({
+      where: { libraryId: id, mediaType: 'book' },
+      attributes: ['id'],
+      ...(skipAsin || skipIsbn ? { include: [{ model: Database.bookModel, attributes: ['asin', 'isbn'], required: true }] } : {}),
+      order: [['createdAt', 'ASC'], ['id', 'ASC']]
+    })
+    const itemIds = items.filter((item) => !(skipAsin && item.book.asin) && !(skipIsbn && item.book.isbn)).map((item) => item.id)
+    if (!itemIds.length) return res.status(400).send('No books are eligible for matching in this library.')
+
+    const overwrite = !!Database.serverSettings.scannerPreferMatchedMetadata
+    const job = await AudiobookDBMatchManager.enqueue({
+      userId: req.user.id,
+      libraryIds: [id],
+      itemIds,
+      options: { provider: 'audiobookdb', overrideDetails: overwrite, overrideCover: overwrite },
+      title: `Matching books in "${name}"`,
+      kind: 'library'
+    })
+    if (!job) return res.status(409).send('This library already has a match or scan in progress.')
+    return res.sendStatus(200)
   }
 
   /**

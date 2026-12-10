@@ -88,10 +88,16 @@
         <p class="hidden md:block">{{ $formatNumber(numShowing) }} {{ entityName }}</p>
 
         <div class="grow hidden sm:inline-block" />
-        <ui-btn v-if="userCanUpdate && !isBatchSelecting" :loading="processingAuthors" color="bg-primary" small @click="matchAllAuthors">{{ $strings.ButtonMatchAllAuthors }}</ui-btn>
+        <div v-if="userCanUpdate && !isBatchSelecting" class="flex items-center gap-1.5 sm:gap-2">
+          <select v-model="authorMatchProvider" :aria-label="$strings.LabelProvider" :disabled="processingAuthors" class="h-8 w-26 rounded-sm border border-gray-600 bg-primary px-1 text-sm text-gray-100 sm:w-32 sm:px-2">
+            <option value="audnexus">Audnexus</option>
+            <option value="audiobookdb">AudiobookDB</option>
+          </select>
+          <ui-btn :loading="processingAuthors" color="bg-primary" small @click="matchAllAuthors">{{ $strings.ButtonMatchAllAuthors }}</ui-btn>
+        </div>
 
         <!-- author sort select -->
-        <controls-sort-select v-model="settings.authorSortBy" :descending.sync="settings.authorSortDesc" :items="authorSortItems" class="w-36 sm:w-44 md:w-48 h-7.5 ml-1 sm:ml-4" @change="updateAuthorSort" />
+        <controls-sort-select v-model="settings.authorSortBy" :descending.sync="settings.authorSortDesc" :items="authorSortItems" class="w-20 sm:w-44 md:w-48 h-7.5 ml-1 sm:ml-4" @change="updateAuthorSort" />
       </template>
       <!-- home page -->
       <template v-else-if="isHome">
@@ -120,7 +126,8 @@ export default {
       totalEntities: 0,
       processingSeries: false,
       processingIssues: false,
-      processingAuthors: false
+      processingAuthors: false,
+      authorMatchProviderOverride: null
     }
   },
   computed: {
@@ -226,6 +233,14 @@ export default {
     },
     libraryProvider() {
       return this.$store.getters['libraries/getLibraryProvider'](this.currentLibraryId) || 'google'
+    },
+    authorMatchProvider: {
+      get() {
+        return this.authorMatchProviderOverride || (this.libraryProvider === 'audiobookdb' ? 'audiobookdb' : 'audnexus')
+      },
+      set(provider) {
+        this.authorMatchProviderOverride = provider
+      }
     },
     currentLibraryMediaType() {
       return this.$store.getters['libraries/getCurrentLibraryMediaType']
@@ -474,44 +489,57 @@ export default {
       return response.authors
     },
     async matchAllAuthors() {
-      this.processingAuthors = true
+      if (this.processingAuthors) return
+      const useAudiobookDB = this.authorMatchProvider === 'audiobookdb'
+      if (useAudiobookDB && !confirm(this.$strings.MessageConfirmAudiobookDBMatchAllAuthors)) return
 
+      this.processingAuthors = true
       try {
         const authors = await this.fetchAllAuthors()
+        const region = this.libraryProvider.startsWith('audible.') ? this.libraryProvider.split('.').pop() || 'us' : 'us'
+        const counts = { updated: 0, unchanged: 0, notFound: 0, ambiguous: 0 }
+        let remaining = 0
 
-        for (const author of authors) {
-          const payload = {}
-          if (author.asin) payload.asin = author.asin
-          else payload.q = author.name
-
-          payload.region = 'us'
-          if (this.libraryProvider.startsWith('audible.')) {
-            payload.region = this.libraryProvider.split('.').pop() || 'us'
-          }
-
+        for (const [index, author] of authors.entries()) {
+          const payload = useAudiobookDB ? { provider: 'audiobookdb', q: author.name } : author.asin ? { asin: author.asin, region } : { q: author.name, region }
           this.$eventBus.$emit(`searching-author-${author.id}`, true)
 
-          var response = await this.$axios.$post(`/api/authors/${author.id}/match`, payload).catch((error) => {
-            console.error('Failed', error)
-            return null
-          })
-          if (!response) {
-            console.error(`Author ${author.name} not found`)
-            this.$toast.error(this.$getString('ToastAuthorNotFound', [author.name]))
-          } else if (response.updated) {
-            if (response.author.imagePath) console.log(`Author ${response.author.name} was updated`)
-            else console.log(`Author ${response.author.name} was updated (no image found)`)
-          } else {
-            console.log(`No updates were made for Author ${response.author.name}`)
+          try {
+            const response = await this.$axios.$post(`/api/authors/${author.id}/match`, payload)
+            if (response.updated) counts.updated++
+            else counts.unchanged++
+          } catch (error) {
+            if (!useAudiobookDB) {
+              console.error(`Author ${author.name} did not match`, error)
+              this.$toast.error(this.$getString('ToastAuthorNotFound', [author.name]))
+            } else {
+              const response = error.response
+              if (response?.status === 404) {
+                counts.notFound++
+                console.warn('AudiobookDB author not found:', author.name)
+              } else if (response?.status === 409) {
+                counts.ambiguous++
+                console.warn('AudiobookDB author ambiguous:', author.name)
+              } else {
+                const reason = response?.data?.error || this.$strings.ToastMatchAllAuthorsFailed
+                remaining = authors.length - index - 1
+                this.$toast.error(this.$getString('ToastAudiobookDBMatchAllAuthorsStopped', [author.name, reason]))
+                break
+              }
+            }
+          } finally {
+            this.$eventBus.$emit(`searching-author-${author.id}`, false)
           }
-
-          this.$eventBus.$emit(`searching-author-${author.id}`, false)
+        }
+        if (useAudiobookDB) {
+          this.$toast.info(this.$getString('ToastAudiobookDBMatchAllAuthorsSummary', [counts.updated, counts.unchanged, counts.notFound, counts.ambiguous, remaining]))
         }
       } catch (error) {
         console.error('Failed to match all authors', error)
         this.$toast.error(this.$strings.ToastMatchAllAuthorsFailed)
+      } finally {
+        this.processingAuthors = false
       }
-      this.processingAuthors = false
     },
     removeAllIssues() {
       if (confirm(`Are you sure you want to remove all library items with issues?\n\nNote: This will not delete any files`)) {

@@ -137,3 +137,62 @@ describe('AuthorController', () => {
     })
   })
 })
+function captureResponse() {
+  return {
+    statusCode: 200,
+    body: null,
+    status(code) {
+      this.statusCode = code
+      return this
+    },
+    send(body) {
+      this.body = body
+      return this
+    },
+    json(body) {
+      return this.send(body)
+    }
+  }
+}
+
+describe('AudiobookDB identity on author merge', () => {
+  const personId = 'ypMPwXzWXaiX'
+  let previousConnection
+  let source
+  let target
+
+  beforeEach(async () => {
+    previousConnection = Database.sequelize
+    Database.sequelize = new Sequelize({ dialect: 'sqlite', storage: ':memory:', logging: false })
+    await Database.buildModels()
+    const library = await Database.libraryModel.create({ name: 'Author merge', mediaType: 'book' })
+    source = await Database.authorModel.create({ name: 'A. Writer', libraryId: library.id })
+    target = await Database.authorModel.create({ name: 'Author Writer', libraryId: library.id })
+    await Database.audiobookDBAuthorIdentityModel.create({ authorId: source.id, personId })
+  })
+
+  afterEach(async () => {
+    await Database.sequelize.close()
+    Database.sequelize = previousConnection
+  })
+
+  it('keeps the linked person available on the surviving author', async () => {
+    const res = captureResponse()
+    await AuthorController.update({ author: source, body: { name: target.name } }, res)
+    expect(res.body.author.audiobookDBPersonId).to.equal(personId)
+    expect(await Database.authorModel.findByPk(source.id)).to.equal(null)
+    expect(await Database.audiobookDBAuthorIdentityModel.findByPk(source.id)).to.equal(null)
+    expect((await Database.audiobookDBAuthorIdentityModel.findByPk(target.id)).personId).to.equal(personId)
+  })
+
+  it('rejects a merge between different people without deleting either author', async () => {
+    const otherPersonId = 'VAGbtKRzFLcx'
+    await Database.audiobookDBAuthorIdentityModel.create({ authorId: target.id, personId: otherPersonId })
+    const res = captureResponse()
+    await AuthorController.update({ author: source, body: { name: target.name } }, res)
+    expect(res.statusCode).to.equal(409)
+    expect((await Database.authorModel.findByPk(source.id)).name).to.equal(source.name)
+    expect((await Database.audiobookDBAuthorIdentityModel.findByPk(source.id)).personId).to.equal(personId)
+    expect((await Database.audiobookDBAuthorIdentityModel.findByPk(target.id)).personId).to.equal(otherPersonId)
+  })
+})

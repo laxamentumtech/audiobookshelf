@@ -71,12 +71,89 @@ describe('Scanner quick match explicit flag', () => {
     await libraryItem.media.update({ explicit: true })
 
     searchStub.resolves([{ title: 'Quick Match Book', explicit: false }])
-    const result = await quickMatch()
+    const result = await Scanner.quickMatchLibraryItem(null, libraryItem, { provider: 'audiobookdb', overrideDetails: true })
 
     expect(result.updated).to.equal(true)
     const stored = await Database.bookModel.findByPk(libraryItem.media.id)
     expect(stored.explicit).to.equal(false)
   })
+
+  for (const flag of ['explicit', 'abridged']) {
+    it(`preserves stored ${flag} true without overwrite authorization`, async () => {
+      await libraryItem.media.update({ [flag]: true })
+      searchStub.resolves([{ title: 'Quick Match Book', [flag]: false }])
+      const result = await quickMatch()
+      const stored = await Database.bookModel.findByPk(libraryItem.media.id)
+      expect(stored[flag]).to.equal(true)
+      expect(result.updated).to.equal(false)
+    })
+
+    it(`fills unset ${flag} with deliberate false`, async () => {
+      await libraryItem.media.update({ [flag]: null })
+      searchStub.resolves([{ title: 'Quick Match Book', [flag]: false }])
+      await quickMatch()
+      const stored = await Database.bookModel.findByPk(libraryItem.media.id)
+      expect(stored[flag]).to.equal(false)
+    })
+
+    it(`preserves scan-coerced ${flag} false fill behavior`, async () => {
+      await libraryItem.media.update({ [flag]: false })
+      searchStub.resolves([{ title: 'Quick Match Book', [flag]: true }])
+      await quickMatch()
+      const stored = await Database.bookModel.findByPk(libraryItem.media.id)
+      expect(stored[flag]).to.equal(true)
+    })
+  }
+
+  for (const { label, options, expectedTitle } of [
+    { label: 'uses an edited quick-match title instead of a stale stored ASIN', options: { title: 'Replacement title' }, expectedTitle: 'Replacement title' },
+    { label: 'preserves stored-ASIN identity when the title is unchanged', options: { title: 'Quick Match Book' }, expectedTitle: 'Stored identifier work' },
+    { label: 'preserves deliberate explicit ASIN with an edited title', options: { title: 'Replacement title', asin: 'B00NEWASIN' }, expectedTitle: 'Deliberate identifier work' }
+  ]) {
+    it(label, async () => {
+      searchStub.restore()
+      await libraryItem.media.update({ asin: 'B00B5HZGUG' })
+      const fixtures = {
+        B00B5HZGUG: { id: 'stored-work', title: 'Stored identifier work', asin: 'B00B5HZGUG' },
+        B00NEWASIN: { id: 'deliberate-work', title: 'Deliberate identifier work', asin: 'B00NEWASIN' }
+      }
+      sinon.stub(BookFinder.audiobookdb, 'search').callsFake(async (_title, _author, asin) => [fixtures[asin] || { id: 'replacement-work', title: 'Replacement title' }])
+      await Scanner.quickMatchLibraryItem(null, libraryItem, { provider: 'audiobookdb', overrideDetails: true, ...options })
+      const stored = await Database.bookModel.findByPk(libraryItem.media.id)
+      expect(stored.title).to.equal(expectedTitle)
+    })
+  }
+
+  it('fills a missing publication date without replacing a stored date unless overwrite is enabled', async () => {
+    searchStub.resolves([{ title: 'Quick Match Book', publishedYear: '2013', publishedDate: '2013-03-22' }])
+    await quickMatch()
+    const stored = await Database.bookModel.findByPk(libraryItem.media.id)
+    expect(stored.publishedDate).to.equal('2013-03-22')
+
+    libraryItem = await Database.libraryItemModel.getExpandedById(libraryItem.id)
+    searchStub.resolves([{ title: 'Quick Match Book', publishedYear: '2014', publishedDate: '2014-09-09' }])
+    await quickMatch()
+    await stored.reload()
+    expect(stored.publishedDate).to.equal('2013-03-22')
+
+    await Scanner.quickMatchLibraryItem(null, libraryItem, { provider: 'audiobookdb', overrideDetails: true })
+    await stored.reload()
+    expect(stored.publishedDate).to.equal('2014-09-09')
+  })
+
+  for (const dates of [
+    { publishedYear: '2014', publishedDate: null },
+    { publishedYear: null, publishedDate: '2014-09-09' }
+  ]) {
+    const storedField = dates.publishedYear ? 'year' : 'date'
+    it(`does not pair the stored ${storedField} with a conflicting match in fill-only mode`, async () => {
+      await libraryItem.media.update(dates)
+      searchStub.resolves([{ title: 'Quick Match Book', publishedYear: '2013', publishedDate: '2013-03-22' }])
+      await quickMatch()
+      const stored = await Database.bookModel.findByPk(libraryItem.media.id)
+      expect(stored).to.include(dates)
+    })
+  }
 
   it('applies explicit: true when the stored value is unset', async () => {
     searchStub.resolves([{ title: 'Quick Match Book', explicit: true }])
@@ -112,6 +189,38 @@ describe('Scanner quick match explicit flag', () => {
     expect(stored.explicit).to.equal(false)
     expect(result.updated).to.equal(false)
   })
+
+  for (const { label, title = 'Andorra', subtitle = 'The Leah Chronicles', options = {}, fallback = false, selected } of [
+    { label: 'applies a same-work candidate with the stored separate subtitle', selected: true },
+    { label: 'applies a same-work candidate with an embedded title and redundant separate subtitle', title: 'Andorra: The Leah Chronicles', selected: true },
+    { label: 'rejects a subtitle-bearing candidate for a bare stored title', subtitle: null, selected: false },
+    { label: 'does not attach the stored subtitle to a user title override', title: 'Different stored title', options: { title: 'Andorra' }, selected: false },
+    { label: 'retains the stored subtitle when relaxing only the author', title: 'andorra', fallback: 'andorra - the leah chronicles', selected: true },
+    { label: 'does not attach the stored subtitle to a main-title fallback', title: 'andorra', fallback: 'andorra', selected: false }
+  ]) {
+    it(label, async () => {
+      searchStub.restore()
+      await libraryItem.media.update({ title, subtitle, description: 'Original description' })
+      await libraryItem.media.updateAuthorsFromRequest(['Kate Reading'], libraryItem.libraryId)
+      libraryItem = await Database.libraryItemModel.getExpandedById(libraryItem.id)
+      sinon.stub(BookFinder.audiobookdb, 'search').callsFake(async (queryTitle, author) => {
+        if (fallback && (author || queryTitle !== fallback)) return []
+        return [{ id: 'andorra-work', title: 'Andorra', subtitle: 'The Leah Chronicles', description: 'Matched description' }]
+      })
+
+      const result = await Scanner.quickMatchLibraryItem(null, libraryItem, { provider: 'audiobookdb', overrideDetails: true, ...options })
+
+      const stored = await Database.bookModel.findByPk(libraryItem.media.id)
+      expect(stored.description).to.equal(selected ? 'Matched description' : 'Original description')
+      if (selected) {
+        expect(result.updated).to.equal(true)
+        expect(stored.subtitle).to.equal('The Leah Chronicles')
+      } else {
+        expect(result.warning).to.equal('No audiobookdb match found')
+        expect(result).not.to.have.property('updated')
+      }
+    })
+  }
 
   it('does not apply an unrelated same-prefix book from the relaxed quick-match fallback', async () => {
     searchStub.restore()
@@ -224,18 +333,28 @@ describe('Scanner quick match series sequence', () => {
     return Scanner.quickMatchLibraryItem(null, libraryItem, { provider: 'audiobookdb', overrideDetails: true })
   }
 
+  // Runs the real fill-only path: existing details are not overridden, so
+  // only an empty series description may change.
+  const quickMatchFillOnly = (match) => {
+    searchStub.resolves(Array.isArray(match) ? match : [match])
+    return Scanner.quickMatchLibraryItem(null, libraryItem, { provider: 'audiobookdb' })
+  }
+
+  const getStoredSeries = (seriesName) => Database.seriesModel.getByNameAndLibrary(seriesName, libraryItem.libraryId)
+
   const getStoredSequence = async (seriesName) => {
-    const series = await Database.seriesModel.getByNameAndLibrary(seriesName, libraryItem.libraryId)
+    const series = await getStoredSeries(seriesName)
     const bookSeries = await Database.bookSeriesModel.findOne({
       where: { seriesId: series.id, bookId: libraryItem.media.id }
     })
     return bookSeries ? bookSeries.sequence : undefined
   }
 
-  const addStoredSeries = async (name, sequence) => {
+  const addStoredSeries = async (name, sequence, description = null) => {
     const series = await Database.seriesModel.create({
       name,
       nameIgnorePrefix: name,
+      description,
       libraryId: libraryItem.libraryId
     })
     await Database.bookSeriesModel.create({
@@ -244,6 +363,7 @@ describe('Scanner quick match series sequence', () => {
       sequence
     })
     libraryItem = await Database.libraryItemModel.getExpandedById(libraryItem.id)
+    return series
   }
 
   it('normalizes a provider-omitted sequence on an existing series without crashing (stored "0" -> null)', async () => {
@@ -337,6 +457,112 @@ describe('Scanner quick match series sequence', () => {
 
     expect(result.updated).to.equal(true)
     expect(await getStoredSequence('New Series')).to.equal(null)
+  })
+
+  it('fills a whitespace-only description on an already-associated series without changing membership or sequence', async () => {
+    await addStoredSeries('Coffin Hotel', '2', '\t\n')
+
+    const result = await quickMatchFillOnly({
+      title: 'Quick Match Book',
+      series: [
+        {
+          series: 'Coffin Hotel',
+          sequence: '9',
+          audiobookDBSeriesId: 'CffinHte4444',
+          description: 'A hotel for the dead.'
+        }
+      ]
+    })
+
+    expect(result.updated).to.equal(true)
+    const series = await getStoredSeries('Coffin Hotel')
+    expect(series.description).to.equal('A hotel for the dead.')
+    expect(await getStoredSequence('Coffin Hotel')).to.equal('2')
+    const identity = await Database.audiobookDBSeriesIdentityModel.findByPk(series.id)
+    expect(identity.audiobookDBSeriesId).to.equal('CffinHte4444')
+  })
+
+  it('preserves a manual description and the stored sequence', async () => {
+    await addStoredSeries('Coffin Hotel', '2', 'My own summary.')
+
+    const result = await quickMatchFillOnly({
+      title: 'Quick Match Book',
+      series: [
+        {
+          series: 'Coffin Hotel',
+          sequence: '9',
+          audiobookDBSeriesId: 'CffinHte4444',
+          description: 'Provider summary.'
+        }
+      ]
+    })
+
+    expect(result.updated).to.equal(false)
+    const series = await getStoredSeries('Coffin Hotel')
+    expect(series.description).to.equal('My own summary.')
+    expect(await getStoredSequence('Coffin Hotel')).to.equal('2')
+  })
+
+  it('does not adopt an identity without a description or fill from an unidentified series', async () => {
+    const series = await addStoredSeries('Coffin Hotel', '2')
+    const match = { title: 'Quick Match Book' }
+    const candidate = { series: 'Coffin Hotel', sequence: '2' }
+
+    expect((await quickMatchFillOnly({ ...match, series: [{ ...candidate, audiobookDBSeriesId: 'CffinHte4444' }] })).updated).to.equal(false)
+    expect((await quickMatchFillOnly({ ...match, series: [{ ...candidate, description: 'Unidentified description.' }] })).updated).to.equal(false)
+    expect((await series.reload()).description).to.equal(null)
+    expect(await Database.audiobookDBSeriesIdentityModel.findByPk(series.id)).to.equal(null)
+  })
+
+  it('does not fill series descriptions from another provider', async () => {
+    await addStoredSeries('Coffin Hotel', '2')
+    searchStub.resolves([
+      {
+        title: 'Quick Match Book',
+        series: [
+          {
+            series: 'Coffin Hotel',
+            sequence: '2',
+            audiobookDBSeriesId: 'CffinHte4444',
+            description: 'Wrong provider.'
+          }
+        ]
+      }
+    ])
+
+    const result = await Scanner.quickMatchLibraryItem(null, libraryItem, { provider: 'google', overrideDetails: true })
+
+    expect(result.updated).to.equal(false)
+    const series = await getStoredSeries('Coffin Hotel')
+    expect(series.description).to.equal(null)
+    const identity = await Database.audiobookDBSeriesIdentityModel.findByPk(series.id)
+    expect(identity).to.equal(null)
+  })
+
+  it('does not fill an empty description from a conflicting series identity', async () => {
+    const stored = await addStoredSeries('Coffin Hotel', '2')
+    await Database.audiobookDBSeriesIdentityModel.create({
+      seriesId: stored.id,
+      audiobookDBSeriesId: 'CffinHte4444'
+    })
+
+    const result = await quickMatchFillOnly({
+      title: 'Quick Match Book',
+      series: [
+        {
+          series: 'Coffin Hotel',
+          sequence: '2',
+          audiobookDBSeriesId: 'CffinHte7444',
+          description: 'Another hotel.'
+        }
+      ]
+    })
+
+    expect(result.updated).to.equal(false)
+    const series = await getStoredSeries('Coffin Hotel')
+    expect(series.description).to.equal(null)
+    const identity = await Database.audiobookDBSeriesIdentityModel.findByPk(series.id)
+    expect(identity.audiobookDBSeriesId).to.equal('CffinHte4444')
   })
 })
 describe('Scanner.quickMatchBookBuildUpdatePayload', () => {

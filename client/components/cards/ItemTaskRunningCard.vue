@@ -1,19 +1,19 @@
 <template>
   <div class="flex items-center px-1 overflow-hidden">
     <div class="w-8 flex items-center justify-center">
-      <span v-if="isFinished" :class="taskIconStatus" class="material-symbols text-base">{{ actionIcon }}</span>
+      <span v-if="isFinished || isPaused" :class="taskIconStatus" class="material-symbols text-base">{{ isPaused ? 'pause' : actionIcon }}</span>
       <widgets-loading-spinner v-else />
     </div>
     <div class="grow px-2 taskRunningCardContent">
       <p class="truncate text-sm">{{ title }}</p>
 
-      <p class="truncate text-xs text-gray-300">{{ description }}</p>
+      <p class="truncate text-xs text-gray-300" :title="description">{{ description }}</p>
       <p v-if="specialMessage" class="truncate text-xs text-gray-300">{{ specialMessage }}</p>
 
-      <p v-if="isFailed && failedMessage" class="text-xs truncate text-red-500">{{ failedMessage }}</p>
+      <p v-if="isFailed && failedMessage" role="alert" class="text-xs break-words text-red-500">{{ failedMessage }}</p>
       <p v-else-if="!isFinished && cancelingScan" class="text-xs truncate">Canceling...</p>
     </div>
-    <ui-btn v-if="userIsAdminOrUp && !isFinished && isLibraryScan && !cancelingScan" color="bg-primary" :padding-y="1" :padding-x="1" class="text-xs w-16 max-w-16 truncate mr-1" @click.stop="cancelScan">{{ this.$strings.ButtonCancel }}</ui-btn>
+    <ui-btn v-if="userIsAdminOrUp && !isFinished && (isLibraryScan || isAudiobookDBMatch) && !cancelingScan" color="bg-primary" :padding-y="1" :padding-x="1" class="text-xs w-16 max-w-16 truncate mr-1" @click.stop="cancelScan">{{ this.$strings.ButtonCancel }}</ui-btn>
   </div>
 </template>
 
@@ -100,6 +100,12 @@ export default {
     },
     isLibraryScan() {
       return this.action === 'library-scan' || this.action === 'library-match-all'
+    },
+    isAudiobookDBMatch() {
+      return this.action === 'audiobookdb-match'
+    },
+    isPaused() {
+      return !this.isFinished && this.isAudiobookDBMatch && !!this.task.data?.pausedUntil
     }
   },
   methods: {
@@ -107,6 +113,12 @@ export default {
       // special message for library scan tasks
       if (this.task?.data?.scanResults) {
         const scanResults = this.task.data.scanResults
+        if (this.isAudiobookDBMatch) {
+          const counts = this.$getString('MessageBatchQuickMatchCounts', [scanResults.updated || 0, scanResults.unmatched || 0])
+          const skipped = scanResults.skipped ? this.$getString('MessageTaskMatchItemsSkipped', [scanResults.skipped]) : ''
+          this.specialMessage = skipped ? `${counts}, ${skipped}` : counts
+          return
+        }
         const strs = []
         if (scanResults.added) strs.push(this.$getString('MessageTaskScanItemsAdded', [scanResults.added]))
         if (scanResults.updated) strs.push(this.$getString('MessageTaskScanItemsUpdated', [scanResults.updated]))
@@ -118,7 +130,17 @@ export default {
         this.specialMessage = ''
       }
     },
-    cancelScan() {
+    async cancelScan() {
+      if (this.isAudiobookDBMatch) {
+        this.cancelingScan = true
+        try {
+          await this.$axios.$delete(`/api/tasks/audiobookdb-match/${this.task.id}`)
+        } catch (error) {
+          this.cancelingScan = false
+          this.$toast.error(this.$strings.ToastMatchCancelFailed)
+        }
+        return
+      }
       const libraryId = this.task?.data?.libraryId
       if (!libraryId) {
         console.error('No library id in library-scan task', this.task)

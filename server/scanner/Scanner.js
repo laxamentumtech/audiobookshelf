@@ -52,7 +52,8 @@ class Scanner {
 
     if (libraryItem.isBook) {
       const searchISBN = options.isbn || libraryItem.media.isbn
-      const searchASIN = options.asin || libraryItem.media.asin
+      const titleEdited = provider === 'audiobookdb' && options.title && options.title !== libraryItem.media.title
+      const searchASIN = options.asin || (titleEdited ? null : libraryItem.media.asin)
 
       const results = await BookFinder.search(libraryItem, provider, searchTitle, searchAuthor, searchISBN, searchASIN, { maxFuzzySearches: 2, quickMatch: true })
       if (!results.length) {
@@ -207,14 +208,18 @@ class Scanner {
    */
   async quickMatchBookBuildUpdatePayload(apiRouterCtx, libraryItem, matchData, options) {
     // Update media metadata if not set OR overrideDetails flag
-    const detailKeysToUpdate = ['title', 'subtitle', 'description', 'narrator', 'publisher', 'publishedYear', 'genres', 'tags', 'language', 'explicit', 'abridged', 'asin', 'isbn']
+    const detailKeysToUpdate = ['title', 'subtitle', 'description', 'narrator', 'publisher', 'publishedYear', 'publishedDate', 'genres', 'tags', 'language', 'explicit', 'abridged', 'asin', 'isbn']
     const updatePayload = {}
 
     for (const key in matchData) {
-      // Match metadata can be a deliberate false (e.g. explicit: false),
-      // so guard on presence rather than truthiness.
       const matchValue = matchData[key]
-      if ((matchValue || matchValue === false) && detailKeysToUpdate.includes(key)) {
+      const isFalseFlag = (key === 'explicit' || key === 'abridged') && matchValue === false
+      if ((matchValue || isFalseFlag) && detailKeysToUpdate.includes(key)) {
+        // Fill-only matching must not pair a date with a different stored year.
+        if (!options.overrideDetails && matchData.publishedDate) {
+          if (key === 'publishedDate' && libraryItem.media.publishedYear && libraryItem.media.publishedYear !== matchValue.slice(0, 4)) continue
+          if (key === 'publishedYear' && libraryItem.media.publishedDate && libraryItem.media.publishedDate.slice(0, 4) !== matchValue) continue
+        }
         if (key === 'narrator') {
           if (!libraryItem.media.narrators?.length || options.overrideDetails) {
             updatePayload.narrators = matchValue
@@ -247,15 +252,7 @@ class Scanner {
                 .filter((v) => !!v)
             updatePayload[key] = tagsArray
           }
-        } else if (
-          // Only supplied content-flag booleans (e.g. explicit: false) can
-          // replace an existing opposite value; other fields still fill
-          // only when empty.
-          ((key === 'explicit' || key === 'abridged') && typeof matchValue === 'boolean'
-            ? libraryItem.media[key] !== matchValue
-            : !libraryItem.media[key]) ||
-          options.overrideDetails
-        ) {
+        } else if (!libraryItem.media[key] || options.overrideDetails) {
           updatePayload[key] = matchValue
         }
       }
@@ -321,6 +318,9 @@ class Scanner {
 
     // Add or set series if not set
     let hasSeriesUpdates = false
+    // Series identity and descriptions are AudiobookDB metadata; other
+    // providers must not populate local series fields through a quick match.
+    const isAudiobookDBSeries = options.provider === 'audiobookdb'
     if (matchData.series && (!libraryItem.media.seriesName || options.overrideDetails)) {
       if (!Array.isArray(matchData.series)) matchData.series = [{ series: matchData.series, sequence: matchData.sequence }]
       const seriesIdsRemoved = []
@@ -392,6 +392,21 @@ class Scanner {
       // For all series removed from book, check if it is empty now and should be removed
       if (seriesIdsRemoved.length) {
         await apiRouterCtx.checkRemoveEmptySeries(seriesIdsRemoved)
+      }
+    }
+
+    if (isAudiobookDBSeries && Array.isArray(matchData.series)) {
+      // Apply only to attached series; fill-only matching leaves membership
+      // and sequence unchanged.
+      for (const seriesMatchItem of matchData.series) {
+        if (!seriesMatchItem?.series) continue
+        const existingSeries = libraryItem.media.series.find((s) => s.name.toLowerCase() === seriesMatchItem.series.toLowerCase())
+        if (!existingSeries) continue
+        if (await Database.seriesModel.applyAudiobookDBMetadata(existingSeries, seriesMatchItem)) {
+          hasSeriesUpdates = true
+          SocketAuthority.emitter('series_updated', existingSeries.toOldJSON())
+          Logger.info(`[Scanner] quickMatchBookBuildUpdatePayload: Filled series description for "${existingSeries.name}" in "${libraryItem.media.title}"`)
+        }
       }
     }
 
@@ -551,23 +566,31 @@ class Scanner {
 
     let hasMoreChunks = true
     let isCanceled = false
-    while (hasMoreChunks) {
-      const libraryItems = await Database.libraryItemModel.getLibraryItemsIncrement(offset, limit, { libraryId: library.id })
-      if (!libraryItems.length) {
-        break
-      }
+    let failure = null
+    try {
+      while (hasMoreChunks) {
+        const libraryItems = await Database.libraryItemModel.getLibraryItemsIncrement(offset, limit, { libraryId: library.id })
+        if (!libraryItems.length) break
 
-      offset += limit
-      hasMoreChunks = libraryItems.length === limit
+        offset += limit
+        hasMoreChunks = libraryItems.length === limit
 
-      const shouldContinue = await this.matchLibraryItemsChunk(apiRouterCtx, library, libraryItems, libraryScan)
-      if (!shouldContinue) {
-        isCanceled = true
-        break
+        const shouldContinue = await this.matchLibraryItemsChunk(apiRouterCtx, library, libraryItems, libraryScan)
+        if (!shouldContinue) {
+          isCanceled = true
+          break
+        }
       }
+    } catch (error) {
+      failure = 'Library matching failed. Check the server logs and try again.'
+      Logger.error(`[Scanner] matchLibraryItems: ${failure}`, error)
     }
 
-    if (offset === 0) {
+    if (failure) {
+      libraryScan.setComplete()
+      task.data.scanResults = libraryScan.scanResults
+      task.setFailed({ text: failure })
+    } else if (offset === 0) {
       Logger.error(`[Scanner] matchLibraryItems: Library has no items ${library.id}`)
       libraryScan.setComplete()
       const taskFailedString = {

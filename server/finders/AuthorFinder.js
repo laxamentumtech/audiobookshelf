@@ -2,12 +2,17 @@ const fs = require('../libs/fsExtra')
 const Logger = require('../Logger')
 const Path = require('path')
 const Audnexus = require('../providers/Audnexus')
+const BookFinder = require('./BookFinder')
 
 const { downloadImageFile } = require('../utils/fileUtils')
 
 class AuthorFinder {
   constructor() {
     this.audnexus = new Audnexus()
+  }
+
+  findAudiobookDBAuthor(personId, name, includeAsin) {
+    return personId ? BookFinder.audiobookdb.findAuthorById(personId) : BookFinder.audiobookdb.findAuthorByName(name, includeAsin)
   }
 
   findAuthorByASIN(asin, region) {

@@ -120,8 +120,8 @@ export default {
         })
         .catch((error) => {
           console.error('Failed', error)
-          var errorMsg = err.response ? err.response.data : ''
-          this.$toast.error(errorMsg || 'Match all failed')
+          const errorMsg = error.response?.data
+          this.$toast.error(typeof errorMsg === 'string' ? errorMsg : this.$strings.ToastBatchQuickMatchFailed)
         })
     },
     editClick() {

@@ -1,30 +1,114 @@
 const axios = require('axios').default
-const Throttle = require('p-throttle')
+const { marked } = require('marked')
+const { DomUtils, parseDocument } = require('htmlparser2')
 const packageJson = require('../../package.json')
 const Logger = require('../Logger')
+const AudiobookDBError = require('./AudiobookDBError')
 const { isValidASIN, timestampToSeconds, levenshteinSimilarity } = require('../utils/index')
+
+/**
+ * Serial slot-based request queue.
+ *
+ * Requests start at most one at a time and at least `interval` milliseconds
+ * apart. A slot is consumed when a request actually runs, never when it is
+ * enqueued, and an entry whose deadline has passed settles null at the front
+ * of the queue without running and without spending an interval tick. p-throttle's
+ * strict mode pre-reserves a future slot for every call at enqueue time and
+ * never releases the reservations of calls that expired meanwhile, so a
+ * concurrent overload left permanent future reservations behind that starved
+ * fresh work queued after them; this queue recovers that bounded case without
+ * a shared abort path (p-throttle's `abort()` rejects every queued caller on
+ * the singleton, not just the expired one).
+ *
+ * @param {number} interval - minimum milliseconds between request starts
+ * @returns {function(fn: Function, deadline?: number): Promise<*>}
+ */
+function createSpacedQueue(interval) {
+  const queue = []
+  let nextSlotTime = 0
+  let running = false
+  let timer = null
+
+  const schedule = (delay) => {
+    clearTimeout(timer)
+    timer = setTimeout(pump, Math.max(0, delay))
+  }
+
+  function pump() {
+    timer = null
+    if (running) return
+    const now = Date.now()
+    while (queue.length) {
+      const entry = queue[0]
+      if (entry.deadline != null && now >= entry.deadline) {
+        // Expired before its slot was acquired: settle null without
+        // consuming the slot, so fresh work behind it is not starved.
+        queue.shift()
+        entry.resolve(null)
+        continue
+      }
+      if (now < nextSlotTime) break
+      queue.shift()
+      nextSlotTime = now + interval
+      running = true
+      let result
+      try {
+        result = entry.fn()
+      } catch (error) {
+        running = false
+        entry.reject(error)
+        break
+      }
+      if (result && typeof result.then === 'function') {
+        result.then(
+          (value) => finish(entry.resolve, value),
+          (error) => finish(entry.reject, error)
+        )
+      } else {
+        running = false
+        entry.resolve(result)
+      }
+      break
+    }
+    if (queue.length && !running) schedule(nextSlotTime - Date.now())
+  }
+
+  function finish(settle, value) {
+    running = false
+    settle(value)
+    if (queue.length) {
+      if (Date.now() >= nextSlotTime) pump()
+      else schedule(nextSlotTime - Date.now())
+    }
+  }
+
+  return function (fn, deadline) {
+    return new Promise((resolve, reject) => {
+      queue.push({ fn, deadline, resolve, reject })
+      if (!running) pump()
+    })
+  }
+}
 
 /**
  * Native AudiobookDB provider.
  *
  * One candidate per AudiobookDB release (recording). Book-scoped fields
  * (title, description, authors, genres, tags, series, cover) come from the
- * book; release-scoped fields (narrator, publisher, publishedYear, language,
+ * book; release-scoped fields (narrator, publisher, publication date, language,
  * duration, ASIN, ISBN, cover) come from the release summary ref returned by
  * book detail / external lookup; no per-release detail request is made. An
  * explicitly supplied ASIN resolves only its matchedReleaseId; a miss
  * returns no candidates. ASIN-shaped title text is only an opportunistic
  * probe, and a miss falls through to the normal title (+author) search.
  *
- * API: https://audiobookdb.org/api - anonymous access is allowed via the
- * literal `X-API-Key: anonymous` header; an optional real key is read from
- * the AUDIOBOOKDB_API_KEY environment variable.
+ * API: https://audiobookdb.org/api - an account API key is required via
+ * the server-side AUDIOBOOKDB_API_KEY environment variable.
  */
 class AudiobookDB {
   #responseTimeout = 10000
 
-  // Bounded, sequential fanout: cap hydrated books per search so anonymous
-  // usage (5 req/s) stays conservative.
+  // Bounded, sequential fanout: cap hydrated books per search to conserve quota.
   #maxBooksPerSearch = 5
 
   // Relations hydrated per search hit: release external items carry each
@@ -33,12 +117,9 @@ class AudiobookDB {
 
   constructor() {
     this.baseUrl = 'https://audiobookdb.org/api'
-    // Anonymous tier allows 5 requests/s; 300ms spacing stays well below it.
-    this.limiter = Throttle({
-      limit: 1,
-      strict: true,
-      interval: 300
-    })
+    // Keep requests sequential and conservatively spaced (one request at a
+    // time, 300ms between request starts).
+    this.limiter = createSpacedQueue(300)
   }
 
   get userAgentString() {
@@ -46,28 +127,25 @@ class AudiobookDB {
   }
 
   get apiKey() {
-    return process.env.AUDIOBOOKDB_API_KEY || 'anonymous'
+    return process.env.AUDIOBOOKDB_API_KEY?.trim() || ''
   }
 
   /**
    * Make a rate-limited request to the AudiobookDB API.
    *
-   * The deadline bounds the whole call, including time spent waiting in the
-   * throttle queue: inside the limiter closure the remaining time is checked
-   * and set as the axios timeout, so a queued closure that finally runs past
-   * the deadline never issues a request.
+   * The deadline bounds the whole call, including time spent waiting for a
+   * limiter slot: at slot acquisition the remaining time is checked, so a
+   * call that reaches its slot past the deadline never issues a request.
    *
-   * Shared-queue constraint (p-throttle v4): `throttledFn.abort()` rejects
-   * EVERY unresolved call queued on the limiter, not the single expired one,
-   * so an expired operation cannot be cancelled without also killing
-   * concurrent searches. The real shared limiter is therefore kept and the
-   * deadline is enforced per request instead: a dedicated AbortController is
-   * aborted at the deadline, which cancels only this request's in-flight
-   * axios work (settling it as a CanceledError) while the closure's
-   * remaining-time guard keeps expired queue callbacks from spending quota.
-   * A deadline failure (transport error caused by the abort, or the timer
-   * winning the race) resolves null without logging an API error, so a
-   * budget exhaustion is distinguishable from a server failure.
+   * Limiter contract (slot-based queue below): a slot is acquired by the
+   * call about to run, so an expired queue entry settles null at the front
+   * of the queue without running and without spending an interval tick —
+   * fresh work behind it can proceed normally. Because the slot belongs to
+   * the caller from acquisition, a deadline failure (transport error caused
+   * by the per-call AbortController, or the deadline timer winning the
+   * race) settles null without touching any other queued call. Resolving
+   * null without logging an API error keeps a budget exhaustion
+   * distinguishable from a server failure.
    *
    * @param {string} path
    * @param {string} method
@@ -78,13 +156,18 @@ class AudiobookDB {
    * @returns {Promise<Object|null>}
    */
   async _request(path, method = 'GET', body = null, deadline, expectedMiss404 = false) {
+    const apiKey = this.apiKey
+    if (!apiKey || apiKey === 'anonymous') throw new AudiobookDBError('audiobookdb_key_required')
     if (!deadline || isNaN(deadline)) deadline = Date.now() + this.#responseTimeout
     const config = {
       method,
       url: `${this.baseUrl}${path}`,
+      beforeRedirect: (options) => {
+        if (new URL(options.href).origin !== new URL(this.baseUrl).origin) throw new Error('Unexpected AudiobookDB redirect origin')
+      },
       headers: {
         'User-Agent': this.userAgentString,
-        'X-API-Key': this.apiKey
+        'X-API-Key': apiKey
       }
     }
     if (method === 'POST') {
@@ -94,29 +177,30 @@ class AudiobookDB {
     const controller = new AbortController()
     let deadlineFired = false
     const request = this.limiter(() => {
-      // Throttle waiting is outside axios, so the deadline must be
-      // re-checked here: an expired deadline must never issue a request.
+      // Slot acquisition re-checks the deadline: an expired call must
+      // never issue a request.
       const remaining = deadline - Date.now()
       if (remaining <= 0) return Promise.resolve(null)
       return axios({ ...config, timeout: remaining, signal: controller.signal })
         .then((res) => res.data)
         .catch((error) => {
           if (deadlineFired) return null
-          // An identifier lookup (exact ASIN) that 404s is a normal
-          // identifier miss, not a transport/quota/server failure: log it
-          // separately so misses do not pollute the error log.
+          // A missing exact identifier or a book removed after search is
+          // a normal candidate miss, not a provider outage.
           if (expectedMiss404 && error?.response?.status === 404) {
             Logger.debug(`[AudiobookDB] ${method} ${path} not found (expected identifier miss)`)
             return null
           }
-          Logger.error(`[AudiobookDB] ${method} ${path} request error`, error.message)
-          return null
+          const providerError = AudiobookDBError.fromResponse(error.response)
+          Logger.error(`[AudiobookDB] request failed: ${providerError.code}`)
+          throw providerError
         })
-    })()
-    // p-throttle may not invoke the closure until the deadline passes; the
-    // timer guarantees this promise settles by the deadline either way. When
-    // it fires it aborts the in-flight axios work so it cannot outlive the
-    // deadline and cannot be reported as a server failure.
+    }, deadline)
+    // The limiter slot may not be reached until the deadline passes; the
+    // timer guarantees this promise settles by the deadline either way.
+    // When it fires it aborts the in-flight axios work (already started, so
+    // the slot is the caller's) so it cannot outlive the deadline and cannot
+    // be reported as a server failure.
     let timer
     const deadlineTimer = new Promise((resolve) => {
       timer = setTimeout(() => {
@@ -133,8 +217,61 @@ class AudiobookDB {
     }
   }
 
+  static isValidPersonId(id) {
+    return typeof id === 'string' && /^[346789ABCDEFGHJKLMNPQRTUVWXYabcdefghijkmnpqrtwxyz]{12}$/.test(id)
+  }
+
   static isValidReleaseId(id) {
     return AudiobookDB.isValidPersonId(id)
+  }
+
+  #authorProfile(person, image) {
+    let imageUrl
+    try {
+      const base = new URL(image?.url)
+      if (base.origin === 'https://cdn.audiobookdb.org' && !base.username && !base.password) {
+        base.pathname = `${base.pathname.replace(/\/$/, '')}/large.jpg`
+        imageUrl = base.href
+      }
+    } catch {
+      // A missing or invalid portrait does not prevent a biography match.
+    }
+    const description = typeof person.description === 'string' ? DomUtils.innerText(parseDocument(marked.parse(person.description)).children).trim() : undefined
+    let asin
+    for (const item of person.external || []) {
+      if (item?.category?.title !== 'Audible' || typeof item.itemId !== 'string') continue
+      const candidate = item.itemId.trim().toUpperCase()
+      if (!isValidASIN(candidate)) continue
+      if (asin && asin !== candidate) {
+        asin = undefined
+        break
+      }
+      asin = candidate
+    }
+    return { personId: person.id, description, image: imageUrl, ...(asin ? { asin } : {}) }
+  }
+
+  async findAuthorById(id, deadline = Date.now() + this.#responseTimeout) {
+    if (!AudiobookDB.isValidPersonId(id)) return null
+    const person = await this._request(`/people/${encodeURIComponent(id)}?include=images,roles,external`, 'GET', null, deadline, true)
+    if (!person && Date.now() >= deadline) throw new AudiobookDBError('audiobookdb_unavailable')
+    if (!AudiobookDB.isValidPersonId(person?.id) || person.isHidden || !person.roles?.some((credit) => credit.role?.name === 'Author')) return null
+    return this.#authorProfile(person, person.images?.[0])
+  }
+
+  async findAuthorByName(name, includeAsin = false) {
+    const take = 50
+    const deadline = Date.now() + this.#responseTimeout
+    const params = new URLSearchParams({ role: 'Author', q: name, take: String(take) })
+    const people = await this._request(`/people?${params}`, 'GET', null, deadline)
+    if (!Array.isArray(people)) throw new AudiobookDBError('audiobookdb_unavailable')
+    const wanted = name.normalize().toLowerCase()
+    const exact = people.filter((person) => AudiobookDB.isValidPersonId(person?.id) && !person.isHidden && person.name?.normalize().toLowerCase() === wanted)
+    // A full page cannot establish uniqueness without reading the remaining pages.
+    if (exact.length > 1 || people.length >= take) return { ambiguous: true }
+    if (!exact.length) return null
+    // Only person detail carries external identifiers.
+    return includeAsin ? this.findAuthorById(exact[0].id, deadline) : this.#authorProfile(exact[0], exact[0].image)
   }
 
   /**
@@ -196,11 +333,12 @@ class AudiobookDB {
   }
 
   /**
-   * Map AudiobookDB book series entries to {series, sequence} objects,
-   * omitting sequence when absent.
+   * Map AudiobookDB book series entries to {series, sequence} objects.
+   * Sequence, AudiobookDB identity and plain-text description are included
+   * only when present; no additional request is made.
    *
    * @param {Array|undefined} series
-   * @returns {Array<{series: string, sequence?: string}>|undefined}
+   * @returns {Array<{series: string, sequence?: string, audiobookDBSeriesId?: string, description?: string}>|undefined}
    */
   #mapSeries(series) {
     if (!Array.isArray(series) || !series.length) return undefined
@@ -210,6 +348,12 @@ class AudiobookDB {
         const item = { series: s.series.title }
         const sequence = s.position?.label || s.position?.value || s.ordinal
         if (sequence) item.sequence = String(sequence)
+        // Series IDs use the same nanoid alphabet as people.
+        if (AudiobookDB.isValidPersonId(s.series.id)) item.audiobookDBSeriesId = s.series.id
+        if (typeof s.series.description === 'string') {
+          const description = DomUtils.innerText(parseDocument(marked.parse(s.series.description)).children).trim()
+          if (description) item.description = description
+        }
         return item
       })
     return mapped.length ? mapped : undefined
@@ -241,7 +385,7 @@ class AudiobookDB {
       id: book.id,
       title: book.title,
       subtitle: book.subtitle,
-      description: book.description,
+      description: book.description ? marked.parse(book.description) : undefined,
       author: this.#peopleNames(book.people, 'Author'),
       // The DTO's isAdult is a nullable boolean: null or absent means
       // unknown, so only a real boolean maps to the ABS explicit flag.
@@ -254,17 +398,15 @@ class AudiobookDB {
   }
 
   /**
-   * Extract a positive UTC year from a release date string; anything that
-   * does not parse to a finite year is omitted (never a "NaN" year).
+   * Return the UTC calendar date of the release, if valid.
    *
    * @param {string|undefined} releaseDate
    * @returns {string|undefined}
    */
-  #publishedYear(releaseDate) {
+  #publishedDate(releaseDate) {
     if (!releaseDate) return undefined
-    const year = new Date(releaseDate).getUTCFullYear()
-    if (!Number.isFinite(year) || year <= 0) return undefined
-    return String(year)
+    const date = new Date(releaseDate)
+    return date.getUTCFullYear() > 0 ? date.toISOString().slice(0, 10) : undefined
   }
 
   /**
@@ -276,14 +418,16 @@ class AudiobookDB {
    * @returns {Object}
    */
   #mapRelease(bookBase, release) {
+    const publishedDate = this.#publishedDate(release.releaseDate)
     return {
       ...bookBase,
       releaseId: release.id,
       asin: this.#externalItemId(release.external, 'Audible'),
       isbn: release.isbn,
       narrator: this.#peopleNames(release.people, 'Narrator'),
-      publisher: release.publisher?.name,
-      publishedYear: this.#publishedYear(release.releaseDate),
+      publisher: release.publishers?.map((credit) => credit.creditedName || credit.name).join(', '),
+      publishedYear: publishedDate?.slice(0, 4),
+      publishedDate,
       language: release.language?.name,
       duration: this.parseDurationToMinutes(release.duration),
       cover: this.#imageCover(release.images?.[0]) || bookBase.cover
@@ -312,6 +456,15 @@ class AudiobookDB {
     })
   }
 
+  #requestForMatch(cache, path, method, body, deadline, expectedMiss404 = false) {
+    if (!cache) return this._request(path, method, body, deadline, expectedMiss404)
+    // Only raw responses are reusable. Each attempt still filters authors
+    // and checks recording identity independently.
+    const key = body ? `${path}:${body.q.toLowerCase()}` : path
+    if (!cache.has(key)) cache.set(key, this._request(path, method, body, deadline, expectedMiss404))
+    return cache.get(key)
+  }
+
   /**
    * Resolve an ASIN to its exact recording.
    *
@@ -323,13 +476,14 @@ class AudiobookDB {
    *
    * @param {string} asin
    * @param {number} deadline - absolute Date.now() millisecond deadline
+   * @param {Map<string, Promise<*>>} [cache]
    * @returns {Promise<Object[]>}
    */
-  async resolveByASIN(asin, deadline) {
+  async resolveByASIN(asin, deadline, cache) {
     // A 404 on the exact-ASIN endpoint is a normal identifier miss (unknown
     // ASIN), not a transport/quota/server failure: it is logged separately
     // and must not surface as an API error.
-    const data = await this._request(`/audiobooks/external/audible/${encodeURIComponent(asin)}`, 'GET', null, deadline, true)
+    const data = await this.#requestForMatch(cache, `/audiobooks/external/audible/${encodeURIComponent(asin)}`, 'GET', null, deadline, true)
     if (!data || !data.id) return []
     const matchedReleaseId = data.matchedReleaseId
     if (!matchedReleaseId) return []
@@ -391,15 +545,18 @@ class AudiobookDB {
    * author string (comma-joined) cannot be a server filter; a second check
    * on the hydrated people is kept as a guard.
    *
-   * The whole chain (throttle waiting plus one book-detail request per hit)
-   * is bounded by the aggregate deadline: fulfilled candidates are kept
-   * when the deadline exhausts.
+   * The whole chain (limiter slot waiting plus one book-detail request per
+   * hit) is bounded by the aggregate deadline: fulfilled candidates are kept
+   * when the deadline exhausts, and same-title hits that could not be
+   * examined (past the hydration cap or after the deadline) are returned as
+   * work-level candidates flagged `unexamined` so a plausible competing work
+   * is never silently discarded.
    *
    * @param {string} title
    * @param {string} author
    * @param {string} asin
    * @param {number} timeout
-   * @param {{coversOnly?: boolean}} options
+   * @param {{coversOnly?: boolean, requestCache?: Map<string, Promise<*>>}} options
    * @returns {Promise<Object[]>}
    */
   async search(title, author, asin, timeout = this.#responseTimeout, options = {}) {
@@ -407,6 +564,7 @@ class AudiobookDB {
     author = (author || '').trim()
     const deadline = Date.now() + timeout
     const coversOnly = !!options.coversOnly
+    const cache = options.requestCache
 
     const supplied = (asin || '').trim().toUpperCase()
     if (supplied) {
@@ -424,7 +582,7 @@ class AudiobookDB {
     // An ASIN-shaped title may be an identifier; a probe miss is a miss.
     if (isValidASIN(title.toUpperCase())) {
       if (Date.now() >= deadline) return []
-      const resolved = await this.resolveByASIN(title.toUpperCase(), deadline)
+      const resolved = await this.resolveByASIN(title.toUpperCase(), deadline, cache)
       if (resolved.length) return resolved
     }
 
@@ -434,10 +592,14 @@ class AudiobookDB {
     }
 
     // No request may start once the deadline is exhausted: the call cannot
-    // complete and would only burn anonymous quota in the throttle queue.
+    // complete and would only burn quota in the limiter queue.
     if (Date.now() >= deadline) return []
 
-    const hits = await this._request('/search', 'POST', { q: title, type: 'books' }, deadline)
+    // Book search indexes both title and author credits. Include the author
+    // for short titles so the query satisfies the API's three-character
+    // minimum without discarding valid books such as "It".
+    const query = title.length < 3 ? `${title} ${author}` : title
+    const hits = await this.#requestForMatch(cache, '/search', 'POST', { q: query, type: 'books' }, deadline)
     if (!Array.isArray(hits) || !hits.length) return []
 
     const authorNames = author.split(',').map((name) => name.trim()).filter(Boolean)
@@ -449,8 +611,25 @@ class AudiobookDB {
     // book can rank below the first #maxBooksPerSearch hits.
     const prefiltered = filterByAuthor ? hits.filter((hit) => this.bookAuthorsContain(hit, authorNames)) : hits
     const books = []
-    for (const hit of prefiltered.slice(0, this.#maxBooksPerSearch)) {
-      if (!hit?.id || Date.now() >= deadline) break
+    const hydratedIds = new Set()
+    // Hits the bounded hydration could not reach (past the cap, or once the
+    // shared deadline expired) whose indexed title is exactly the query
+    // title: a same-title work the search returned but this call never
+    // examined. They are kept as work-level `unexamined` candidates so a
+    // plausible competing work is never silently discarded, and downstream
+    // work-id uniqueness cannot read the surviving subset as certainty.
+    // Only exact-title competitors qualify: unrelated beyond-cap hits are
+    // not ambiguity, and no exhaustive catalog uniqueness is attempted.
+    const queryTitleKey = this.titleKey(title)
+    const competitors = []
+    let examinedCount = 0
+    for (const hit of prefiltered) {
+      if (!hit?.id) break
+      if (examinedCount >= this.#maxBooksPerSearch || Date.now() >= deadline) {
+        if (!coversOnly && this.titleKey(hit.title, hit.subtitle) === queryTitleKey) competitors.push(hit)
+        continue
+      }
+      examinedCount += 1
       if (coversOnly) {
         // Cover lookups only need the hit's cover image; skip the /books/
         // fanout entirely. A hit without a usable cover source contributes
@@ -458,16 +637,53 @@ class AudiobookDB {
         // single work-level candidate.
         const covered = this.#imageCover(hit.coverImage) || this.#imageCover(hit.image) || this.#imageCover(hit.images?.[0])
         if (!covered) continue
-        books.push({ ...hit, releases: [] })
+        books.push({ ...hit, description: undefined, releases: [] })
         continue
       }
-      const book = await this._request(`/books/${hit.id}?include=${this.#hydrationInclude}`, 'GET', null, deadline)
-      if (!book?.id) continue
+      const book = await this.#requestForMatch(cache, `/books/${hit.id}?include=${this.#hydrationInclude}`, 'GET', null, deadline, true)
+      if (!book?.id) {
+        if (Date.now() >= deadline && this.titleKey(hit.title, hit.subtitle) === queryTitleKey) competitors.push(hit)
+        continue
+      }
       const merged = { ...hit, ...book }
       if (filterByAuthor && !this.bookAuthorsContain(merged, authorNames)) continue
+      hydratedIds.add(merged.id)
       books.push(merged)
     }
-    return books.flatMap((book) => this.buildCandidates(book))
+    const candidates = books.flatMap((book) => this.buildCandidates(book))
+    // A competitor of a work this call already returned an examined candidate
+    // for adds no ambiguity, so only distinct work ids are appended.
+    for (const hit of competitors) {
+      if (hydratedIds.has(hit.id) || candidates.some((candidate) => candidate.id === hit.id)) continue
+      candidates.push({ ...this.buildCandidates(hit)[0], unexamined: true })
+    }
+    return candidates
+  }
+
+  /**
+   * Identity key for a title, optionally combined with a separately stored
+   * subtitle: normalized exactly as the BookFinder quick-match identity gate
+   * normalizes (case, diacritics, parentheticals, apostrophes, punctuation
+   * runs), so the combined `Title: Subtitle` and separate
+   * `{ title, subtitle }` representations of one work produce the same key.
+   * Used only to decide whether an unexamined search hit is a plausible
+   * same-title competitor of the query.
+   *
+   * @param {string|undefined} title
+   * @param {string|undefined} [subtitle]
+   * @returns {string}
+   */
+  titleKey(title, subtitle) {
+    const joined = [title, subtitle].filter((part) => typeof part === 'string' && part.trim()).join(' - ')
+    if (!joined) return ''
+    return joined
+      .replace(/\([^)]*\)/g, ' ')
+      .replace(/'/g, '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .trim()
   }
 
   /**
@@ -494,14 +710,17 @@ class AudiobookDB {
 
   /**
    * True when every requested author name matches one of the book's author
-   * credits under a tolerant token rule: single-letter initials are ignored
-   * ("Devon C. Ford" compares as "devon ford"), and every remaining
+   * credits under a tolerant token rule: LATIN single-letter initials are
+   * ignored ("Devon C. Ford" compares as "devon ford"), and every remaining
    * requested token must appear in the credit (containment in either
    * direction, e.g. abbreviated names, or a Levenshtein similarity of at
-   * least 0.95, e.g. diacritic/stress variants). The requested name is a
-   * subset of the credit, so "Smith" matches "Smith, John" and a reordered
-   * "Patrick O'Brien" matches "O'Brien, Patrick", while a one-letter
-   * mutation ("Kate Reeding" vs "Kate Reading") does not.
+   * least 0.95, e.g. diacritic/stress variants). A one-character token in a
+   * non-Latin script (e.g. the surname 莫 in 莫 言, or the distinguishing 金
+   * vs 朴 in 金 仁淑/朴 仁淑) is a meaningful name, never a Latin initial, so
+   * it is kept. The requested name is a subset of the credit, so "Smith"
+   * matches "Smith, John" and a reordered "Patrick O'Brien" matches
+   * "O'Brien, Patrick", while a one-letter mutation ("Kate Reeding" vs "Kate
+   * Reading") does not.
    *
    * @param {Object} book - hydrated BookDTO (or raw search hit)
    * @param {string[]} authorNames - trimmed (lowercased) author names
@@ -509,7 +728,9 @@ class AudiobookDB {
    */
   #authorTokens(name) {
     const normalized = this.normalizeAuthorName(name)
-    return normalized.split(' ').filter((token) => token.length > 1)
+    // A single Latin letter may be an ignorable initial; a single non-Latin
+    // letter (CJK, Cyrillic, Greek, ...) is a meaningful name token.
+    return normalized.split(' ').filter((token) => token.length > 1 || !/^[a-z]$/.test(token))
   }
 
   #tokenMatch(a, b) {

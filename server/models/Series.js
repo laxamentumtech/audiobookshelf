@@ -93,6 +93,39 @@ class Series extends Model {
   }
 
   /**
+   * Fill an empty local description from a selected AudiobookDB series and
+   * link its upstream identity. A series already linked to another upstream
+   * identity is left untouched. The description write is conditional on the
+   * stored value still being empty, so a concurrent user edit wins.
+   *
+   * @param {Series} series
+   * @param {{audiobookDBSeriesId?: string, description?: string}} metadata
+   * @returns {Promise<boolean>} true when the description was filled
+   */
+  static async applyAudiobookDBMetadata(series, metadata) {
+    const description = typeof metadata?.description === 'string' ? metadata.description.trim() : ''
+    if (!description || series.description?.trim()) return false
+    const identityModel = this.sequelize.models.audiobookDBSeriesIdentity
+    const upstreamId = metadata?.audiobookDBSeriesId
+    if (!identityModel.isValidSeriesId(upstreamId)) return false
+
+    const filled = await this.sequelize.transaction(async (transaction) => {
+      const identity = await identityModel.findByPk(series.id, { transaction })
+      if (identity && identity.audiobookDBSeriesId !== upstreamId) return false
+
+      const [updatedCount] = await this.update(
+        { description },
+        { where: { id: series.id, description: series.description ?? null }, transaction }
+      )
+      if (!updatedCount) return false
+      if (!identity) await identityModel.create({ seriesId: series.id, audiobookDBSeriesId: upstreamId }, { transaction })
+      return true
+    })
+    if (filled) series.set({ description, updatedAt: new Date() }, { raw: true })
+    return filled
+  }
+
+  /**
    * Initialize model
    * @param {import('../Database').sequelize} sequelize
    */

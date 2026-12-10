@@ -256,6 +256,10 @@ export default {
     taskFinished(task) {
       console.log('Task finished', task)
       this.$store.commit('tasks/addUpdateTask', task)
+      if ((task.action === 'library-match-all' || task.action === 'audiobookdb-match') && task.isFailed) {
+        const message = task.errorKey && this.$strings[task.errorKey] ? this.$getString(task.errorKey, task.errorSubs) : task.error
+        this.$toast.error(message || this.$strings.ToastBatchQuickMatchFailed, { timeout: 30000 })
+      }
     },
     taskProgress(data) {
       this.$store.commit('tasks/updateTaskProgress', { libraryItemId: data.libraryItemId, progress: `${Math.round(data.progress)}%` })
@@ -350,15 +354,11 @@ export default {
       location.reload()
     },
     batchQuickMatchComplete(result) {
-      var success = result.success || false
-      var toast = 'Batch quick match complete!\n' + result.updates + ' Updated'
-      if (result.unmatched && result.unmatched > 0) {
-        toast += '\n' + result.unmatched + ' with no matches'
-      }
-      if (success) {
-        this.$toast.success(toast)
+      const counts = this.$getString('MessageBatchQuickMatchCounts', [result.updates || 0, result.unmatched || 0])
+      if (result.success) {
+        this.$toast.success(`${this.$strings.ToastBatchQuickMatchComplete}\n${counts}`)
       } else {
-        this.$toast.info(toast)
+        this.$toast.error(`${result.error || this.$strings.ToastBatchQuickMatchFailed}\n${counts}`, { timeout: 30000 })
       }
     },
     adminMessageEvt(message) {

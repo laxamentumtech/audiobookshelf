@@ -1,7 +1,11 @@
 <template>
-  <div class="page" :class="streamLibraryItem ? 'streaming' : ''">
-    <app-book-shelf-toolbar :selected-series="series" />
-    <app-lazy-bookshelf page="series-books" :series-id="seriesId" />
+  <div class="page flex flex-col" :class="streamLibraryItem ? 'streaming' : ''">
+    <app-book-shelf-toolbar :selected-series="series" class="shrink-0" />
+    <section v-if="series.description && series.description.trim()" aria-labelledby="series-description-label" class="shrink-0 px-4 py-3 sm:px-8">
+      <h2 id="series-description-label" class="mb-1 text-sm font-semibold text-white/80">{{ $strings.LabelDescription }}</h2>
+      <p class="max-h-[25vh] max-w-3xl overflow-y-auto whitespace-pre-wrap break-words pr-2 text-sm leading-relaxed text-white" tabindex="0">{{ series.description }}</p>
+    </section>
+    <app-lazy-bookshelf ref="bookshelf" page="series-books" :series-id="seriesId" class="min-h-0 flex-1" />
   </div>
 </template>
 
@@ -42,7 +46,10 @@ export default {
   },
   methods: {
     seriesUpdated(series) {
-      this.series = series
+      if (series.id !== this.seriesId) return
+      const descriptionChanged = series.description !== undefined && series.description !== this.series.description
+      this.series = { ...this.series, ...series }
+      if (descriptionChanged) this.$nextTick(() => this.$refs.bookshelf?.initSizeData())
     }
   },
   mounted() {

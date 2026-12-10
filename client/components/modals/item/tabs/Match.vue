@@ -17,10 +17,12 @@
         <ui-btn class="mt-5 ml-1" type="submit">{{ $strings.ButtonSearch }}</ui-btn>
       </div>
     </form>
+    <widgets-audiobookdb-attribution v-if="!isPodcast && provider === 'audiobookdb'" class="mt-3" />
     <div v-show="processing" class="flex h-full items-center justify-center">
       <p>{{ $strings.MessageLoading }}</p>
     </div>
-    <div v-show="!processing && !searchResults.length && hasSearched" class="flex h-full items-center justify-center">
+    <p v-if="searchError" role="alert" class="mt-4 text-error">{{ searchError }}</p>
+    <div v-show="!processing && !searchError && !searchResults.length && hasSearched" class="flex h-full items-center justify-center">
       <p>{{ $strings.MessageNoResults }}</p>
     </div>
     <div v-show="!processing" class="w-full max-h-full overflow-y-auto overflow-x-hidden matchListWrapper mt-4">
@@ -35,6 +37,7 @@
         </div>
         <p class="text-xl pl-3">{{ $strings.HeaderUpdateDetails }}</p>
       </div>
+      <widgets-audiobookdb-attribution v-if="!isPodcast && provider === 'audiobookdb'" class="mb-4" />
       <ui-checkbox v-model="selectAll" :label="$strings.LabelSelectAll" checkbox-bg="bg" @input="selectAllToggled" />
       <form @submit.prevent="submitMatchUpdate">
         <div v-if="selectedMatchOrig.cover" class="flex flex-wrap md:flex-nowrap items-center justify-center">
@@ -118,6 +121,16 @@
             <ui-text-input-with-label v-model="selectedMatch.publishedYear" :disabled="!selectedMatchUsage.publishedYear" :label="$strings.LabelPublishYear" />
             <p v-if="mediaMetadata.publishedYear" class="text-xs ml-1 text-white/60">
               {{ $strings.LabelCurrently }} <a :title="$strings.LabelClickToUseCurrentValue" class="cursor-pointer hover:underline" @click.stop="setMatchFieldValue('publishedYear', mediaMetadata.publishedYear)">{{ mediaMetadata.publishedYear }}</a>
+            </p>
+          </div>
+        </div>
+
+        <div v-if="selectedMatchOrig.publishedDate" class="flex items-center py-2">
+          <ui-checkbox v-model="selectedMatchUsage.publishedDate" checkbox-bg="bg" @input="checkboxToggled" />
+          <div class="grow ml-4">
+            <ui-text-input-with-label v-model="selectedMatch.publishedDate" :disabled="!selectedMatchUsage.publishedDate" :label="$strings.LabelReleaseDate" />
+            <p v-if="mediaMetadata.publishedDate" class="text-xs ml-1 text-white/60">
+              {{ $strings.LabelCurrently }} <a :title="$strings.LabelClickToUseCurrentValue" class="cursor-pointer hover:underline" @click.stop="setMatchFieldValue('publishedDate', mediaMetadata.publishedDate)">{{ mediaMetadata.publishedDate }}</a>
             </p>
           </div>
         </div>
@@ -213,14 +226,14 @@
             </p>
           </div>
         </div>
-        <div v-if="selectedMatchOrig.explicit != null" class="flex items-center pb-2" :class="{ 'pt-2': mediaMetadata.explicit == null }">
+        <div v-if="typeof selectedMatchOrig.explicit === 'boolean'" class="flex items-center pb-2" :class="{ 'pt-2': mediaMetadata.explicit == null }">
           <ui-checkbox v-model="selectedMatchUsage.explicit" checkbox-bg="bg" @input="checkboxToggled" />
           <div class="grow ml-4" :class="{ 'pt-4': mediaMetadata.explicit != null }">
             <ui-checkbox v-model="selectedMatch.explicit" :label="$strings.LabelExplicit" :disabled="!selectedMatchUsage.explicit" :checkbox-bg="!selectedMatchUsage.explicit ? 'bg' : 'primary'" border-color="gray-600" label-class="pl-2 text-base font-semibold" />
             <p v-if="mediaMetadata.explicit != null" class="text-xs ml-1 text-white/60">{{ $strings.LabelCurrently }} {{ mediaMetadata.explicit ? $strings.LabelExplicitChecked : $strings.LabelExplicitUnchecked }}</p>
           </div>
         </div>
-        <div v-if="selectedMatchOrig.abridged != null" class="flex items-center pb-2" :class="{ 'pt-2': mediaMetadata.abridged == null }">
+        <div v-if="typeof selectedMatchOrig.abridged === 'boolean'" class="flex items-center pb-2" :class="{ 'pt-2': mediaMetadata.abridged == null }">
           <ui-checkbox v-model="selectedMatchUsage.abridged" checkbox-bg="bg" @input="checkboxToggled" />
           <div class="grow ml-4" :class="{ 'pt-4': mediaMetadata.abridged != null }">
             <ui-checkbox v-model="selectedMatch.abridged" :label="$strings.LabelAbridged" :disabled="!selectedMatchUsage.abridged" :checkbox-bg="!selectedMatchUsage.abridged ? 'bg' : 'primary'" border-color="gray-600" label-class="pl-2 text-base font-semibold" />
@@ -254,10 +267,10 @@ export default {
       lastPrefilledAsin: '',
       searchTitleEdited: false,
       searchAsinEdited: false,
-      lastSearch: null,
       provider: 'google',
       searchResults: [],
       hasSearched: false,
+      searchError: '',
       selectedMatch: null,
       selectedMatchOrig: null,
       waitingForProviders: false,
@@ -270,6 +283,7 @@ export default {
         description: true,
         publisher: true,
         publishedYear: true,
+        publishedDate: true,
         series: true,
         genres: true,
         tags: true,
@@ -460,13 +474,12 @@ export default {
     },
     async runSearch() {
       const searchQuery = this.getSearchQuery()
-      if (this.lastSearch === searchQuery) return
+      this.searchError = ''
       this.searchResults = []
       this.isProcessing = true
-      this.lastSearch = searchQuery
       const searchEntity = this.isPodcast ? 'podcast' : 'books'
       let results = await this.$axios.$get(`/api/search/${searchEntity}?${searchQuery}`, { timeout: 20000 }).catch((error) => {
-        console.error('Failed', error)
+        this.searchError = typeof error.response?.data?.error === 'string' ? error.response.data.error : typeof error.response?.data === 'string' ? error.response.data : this.$strings.ToastUnknownError
         return []
       })
       // console.log('Got search results', results)
@@ -499,6 +512,7 @@ export default {
         description: true,
         publisher: true,
         publishedYear: true,
+        publishedDate: true,
         series: true,
         genres: true,
         tags: true,
@@ -560,6 +574,7 @@ export default {
 
       if (this.libraryItem.id !== this.libraryItemId) {
         this.searchResults = []
+        this.searchError = ''
         this.hasSearched = false
         this.searchAsin = ''
         this.lastPrefilledAsin = ''
@@ -595,7 +610,9 @@ export default {
                 id: `new-${Math.floor(Math.random() * 10000)}`,
                 displayName: se.sequence ? `${se.series} #${se.sequence}` : se.series,
                 name: se.series,
-                sequence: se.sequence || ''
+                sequence: se.sequence || '',
+                audiobookDBSeriesId: se.audiobookDBSeriesId,
+                description: se.description
               }
             })
           }
@@ -629,15 +646,15 @@ export default {
             if (!Array.isArray(this.selectedMatch[key])) {
               console.error('Invalid series in selectedMatch', this.selectedMatch[key])
             } else {
-              var seriesPayload = []
-              this.selectedMatch[key].forEach((seriesItem) =>
-                seriesPayload.push({
+              updatePayload.metadata.series = this.selectedMatch[key].map((seriesItem) => {
+                const original = this.selectedMatchOrig.series.find((item) => item.id === seriesItem.id && item.name === seriesItem.name)
+                return {
                   id: seriesItem.id,
                   name: seriesItem.name,
-                  sequence: seriesItem.sequence
-                })
-              )
-              updatePayload.metadata.series = seriesPayload
+                  sequence: seriesItem.sequence,
+                  ...(original?.audiobookDBSeriesId && original.description ? { audiobookDBSeriesId: original.audiobookDBSeriesId, description: original.description } : {})
+                }
+              })
             }
           } else if (key === 'author' && !this.isPodcast) {
             var authors = this.selectedMatch[key]

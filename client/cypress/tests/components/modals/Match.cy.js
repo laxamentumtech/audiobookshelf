@@ -144,6 +144,64 @@ describe('Match', () => {
     })
   })
 
+  it('shows actionable provider failure and allows the identical query to succeed on retry', () => {
+    localStorage.setItem('book-provider', 'audiobookdb')
+    const mocks = createMocks()
+    mocks.$axios.$get.onFirstCall().rejects({ response: { data: { error: 'Set AUDIOBOOKDB_API_KEY on the server', code: 'audiobookdb_key_required' } } })
+    mocks.$axios.$get.onSecondCall().resolves([{ title: 'Recovered match' }])
+    cy.mount(Match, { propsData, mocks, stubs })
+    cy.get('[role="alert"]').should('contain', 'Set AUDIOBOOKDB_API_KEY on the server')
+    cy.contains('No Results').should('not.be.visible')
+    cy.contains('button[type="submit"]', 'Search').click()
+    cy.get('[role="alert"]').should('not.exist')
+    cy.get('[cy-id="result"]').should('exist')
+  })
+
+  it('shows the edition publisher and full release date and submits both details', () => {
+    cy.mount(Match, { propsData, mocks: createMocks(), stubs }).then(({ component }) => {
+      component.selectMatch({ title: 'The Martian', publisher: 'Podium Publishing', publishedYear: '2013', publishedDate: '2013-03-22' })
+    })
+    cy.get('input[aria-label="Publisher"]').should('have.value', 'Podium Publishing')
+    cy.get('input[aria-label="Release Date"]').should('have.value', '2013-03-22')
+    cy.contains('button[type="submit"]', 'Submit').click()
+    cy.get('@patch').should('have.been.calledOnceWith', '/api/items/library-item-1/media', {
+      metadata: { title: 'The Martian', publisher: 'Podium Publishing', publishedYear: '2013', publishedDate: '2013-03-22' }
+    })
+  })
+
+  it('includes the description only for the selected catalog series, not a renamed entry', () => {
+    cy.mount(Match, { propsData, mocks: createMocks(), stubs }).then(({ component }) => {
+      component.selectMatch({
+        title: 'Matched Title',
+        series: [
+          { series: 'Skybound', sequence: '2.5', audiobookDBSeriesId: '3m9MUBPhxFME', description: 'The Skybound series description.' },
+          { series: 'Unchanged Source', sequence: '1', audiobookDBSeriesId: 'VAGbtKRzFLcx', description: 'The original series description.' }
+        ]
+      })
+      component.selectedMatch.series[1].name = 'Local replacement'
+    })
+    cy.contains('button[type="submit"]', 'Submit').click()
+    cy.get('@patch').then((patch) => {
+      const [url, { metadata }] = patch.firstCall.args
+      expect(url).to.equal('/api/items/library-item-1/media')
+      expect(metadata.series[0]).to.include({ name: 'Skybound', sequence: '2.5', audiobookDBSeriesId: '3m9MUBPhxFME', description: 'The Skybound series description.' })
+      expect(metadata.series[1]).to.include({ name: 'Local replacement', sequence: '1' })
+      expect(metadata.series[1]).not.to.have.any.keys('audiobookDBSeriesId', 'description')
+    })
+  })
+
+  it('applies deliberately false abridged without applying unknown explicit', () => {
+    cy.mount(Match, { propsData, mocks: createMocks(), stubs }).then(({ component }) => {
+      component.selectMatch({ title: 'Matched Title', abridged: false, explicit: null })
+    })
+    cy.contains('label', 'Abridged').should('exist')
+    cy.contains('label', 'Explicit').should('not.exist')
+    cy.contains('button[type="submit"]', 'Submit').click()
+    cy.get('@patch').should('have.been.calledOnceWith', '/api/items/library-item-1/media', {
+      metadata: { title: 'Matched Title', abridged: false }
+    })
+  })
+
   it('includes explicit false in the update payload when the candidate has explicit false', () => {
     const candidate = { title: 'Matched Title', explicit: false }
     // Select the candidate through the component's normal selection method

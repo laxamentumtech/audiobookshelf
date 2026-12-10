@@ -8,6 +8,8 @@ const LibraryItemController = require('../../../server/controllers/LibraryItemCo
 const ApiCacheManager = require('../../../server/managers/ApiCacheManager')
 const Auth = require('../../../server/Auth')
 const Logger = require('../../../server/Logger')
+const Scanner = require('../../../server/scanner/Scanner')
+const AudiobookDBError = require('../../../server/providers/AudiobookDBError')
 
 describe('LibraryItemController', () => {
   /** @type {ApiRouter} */
@@ -32,6 +34,36 @@ describe('LibraryItemController', () => {
 
     // Clear all tables
     await Database.sequelize.sync({ force: true })
+  })
+
+  describe('AudiobookDB match failures', () => {
+    it('returns a provider failure through the single-item HTTP path', async () => {
+      const error = new AudiobookDBError('audiobookdb_rate_limited', 20)
+      sinon.stub(Scanner, 'quickMatchLibraryItem').rejects(error)
+      const res = {
+        set: sinon.spy(),
+        json: sinon.spy(),
+        status(status) {
+          this.statusCode = status
+          return this
+        }
+      }
+      await LibraryItemController.match.bind(apiRouter)({ body: { provider: 'audiobookdb' }, libraryItem: {} }, res)
+      expect(res.statusCode).to.equal(429)
+      sinon.assert.calledWith(res.set, 'Retry-After', '20')
+      sinon.assert.calledWith(res.json, { error: error.message, code: error.code, retryAfter: 20 })
+    })
+
+    it('rejects a selected batch containing a book the requester cannot access', async () => {
+      sinon.stub(Database.libraryItemModel, 'findAllExpandedWhere').resolves([{ id: 'open', isBook: true }, { id: 'restricted', isBook: true }])
+      const res = { sendStatus: sinon.spy() }
+      const req = {
+        user: { id: 'admin', isAdminOrUp: true, checkCanAccessLibraryItem: (item) => item.id !== 'restricted' },
+        body: { libraryItemIds: ['open', 'restricted'], options: { provider: 'audiobookdb' } }
+      }
+      await LibraryItemController.batchQuickMatch.bind(apiRouter)(req, res)
+      sinon.assert.calledOnceWithExactly(res.sendStatus, 403)
+    })
   })
 
   describe('checkRemoveAuthorsAndSeries', () => {
@@ -199,6 +231,69 @@ describe('LibraryItemController', () => {
       // Series 2 should not be removed because it still has Book 2
       const series2Exists = await Database.seriesModel.checkExistsById(series2Id)
       expect(series2Exists).to.be.true
+    })
+  })
+
+  describe('AudiobookDB series metadata', () => {
+    let bookId
+    let libraryItemId
+    let seriesId
+
+    beforeEach(async () => {
+      const library = await Database.libraryModel.create({ name: 'Series Library', mediaType: 'book' })
+      const folder = await Database.libraryFolderModel.create({ path: '/test', libraryId: library.id })
+      const book = await Database.bookModel.create({ title: 'Series Book', audioFiles: [], tags: [], narrators: [], genres: [], chapters: [] })
+      bookId = book.id
+      const item = await Database.libraryItemModel.create({
+        libraryFiles: [],
+        mediaId: book.id,
+        mediaType: 'book',
+        libraryId: library.id,
+        libraryFolderId: folder.id
+      })
+      libraryItemId = item.id
+      const series = await Database.seriesModel.create({ name: 'Test Series', nameIgnorePrefix: 'Test Series', libraryId: library.id })
+      seriesId = series.id
+      await Database.bookSeriesModel.create({ bookId: book.id, seriesId: series.id, sequence: '2' })
+    })
+
+    const updateMedia = async (payload) => {
+      const libraryItem = await Database.libraryItemModel.getExpandedById(libraryItemId)
+      libraryItem.saveMetadataFile = sinon.stub()
+      const fakeReq = { query: {}, body: payload, libraryItem }
+      const fakeRes = { json: sinon.spy() }
+      await LibraryItemController.updateMedia.bind(apiRouter)(fakeReq, fakeRes)
+      return fakeRes
+    }
+
+    it('fills an empty series description from a manual match and keeps the sequence', async () => {
+      const fakeRes = await updateMedia({
+        metadata: {
+          series: [{ id: seriesId, name: 'Test Series', sequence: '2', audiobookDBSeriesId: 'CffinHte4444', description: 'A hotel for the dead.' }]
+        }
+      })
+
+      expect(fakeRes.json.calledOnce).to.be.true
+      expect(fakeRes.json.firstCall.args[0].updated).to.be.true
+      const series = await Database.seriesModel.findByPk(seriesId)
+      expect(series.description).to.equal('A hotel for the dead.')
+      const identity = await Database.audiobookDBSeriesIdentityModel.findByPk(seriesId)
+      expect(identity.audiobookDBSeriesId).to.equal('CffinHte4444')
+      const bookSeries = await Database.bookSeriesModel.findOne({ where: { bookId, seriesId } })
+      expect(bookSeries.sequence).to.equal('2')
+    })
+
+    it('does not overwrite a manual series description', async () => {
+      await Database.seriesModel.update({ description: 'My own summary.' }, { where: { id: seriesId } })
+
+      await updateMedia({
+        metadata: {
+          series: [{ id: seriesId, name: 'Test Series', sequence: '2', audiobookDBSeriesId: 'CffinHte4444', description: 'Provider summary.' }]
+        }
+      })
+
+      const series = await Database.seriesModel.findByPk(seriesId)
+      expect(series.description).to.equal('My own summary.')
     })
   })
 

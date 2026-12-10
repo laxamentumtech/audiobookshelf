@@ -1,6 +1,7 @@
 const { Request, Response } = require('express')
 const Logger = require('../Logger')
 const BookFinder = require('../finders/BookFinder')
+const AudiobookDBError = require('../providers/AudiobookDBError')
 const PodcastFinder = require('../finders/PodcastFinder')
 const AuthorFinder = require('../finders/AuthorFinder')
 const Database = require('../Database')
@@ -112,6 +113,7 @@ class SearchController {
       res.json(results)
     } catch (error) {
       Logger.error(`[SearchController] findBooks: ${error.message}`)
+      if (error instanceof AudiobookDBError) return error.sendResponse(res)
       if (error instanceof ValidationError || error instanceof NotFoundError) {
         return res.status(error.status).json({ error: error.message })
       }
@@ -139,6 +141,7 @@ class SearchController {
       res.json({ results })
     } catch (error) {
       Logger.error(`[SearchController] findCovers: ${error.message}`)
+      if (error instanceof AudiobookDBError) return error.sendResponse(res)
       if (error instanceof ValidationError) {
         return res.status(error.status).json({ error: error.message })
       }

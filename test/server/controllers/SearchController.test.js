@@ -6,6 +6,7 @@ const Database = require('../../../server/Database')
 const ApiRouter = require('../../../server/routers/ApiRouter')
 const SearchController = require('../../../server/controllers/SearchController')
 const BookFinder = require('../../../server/finders/BookFinder')
+const AudiobookDBError = require('../../../server/providers/AudiobookDBError')
 const ApiCacheManager = require('../../../server/managers/ApiCacheManager')
 const Auth = require('../../../server/Auth')
 const Logger = require('../../../server/Logger')
@@ -36,6 +37,34 @@ describe('SearchController', () => {
     await Database.sequelize.sync({ force: true })
   })
 
+  describe('findCovers', () => {
+    ;[
+      ['audiobookdb_key_required', 503],
+      ['audiobookdb_auth', 502],
+      ['audiobookdb_rate_limited', 429],
+      ['audiobookdb_unavailable', 503]
+    ].forEach(([code, status]) => {
+      it(`returns an actionable ${code} for explicit AudiobookDB cover searches`, async () => {
+        const failure = new AudiobookDBError(code, code === 'audiobookdb_rate_limited' ? 42 : undefined)
+        sinon.stub(BookFinder, 'findCovers').rejects(failure)
+        const res = {
+          json: sinon.spy(),
+          set: sinon.stub().returnsThis(),
+          status: sinon.stub().returnsThis()
+        }
+        await SearchController.findCovers({ query: { provider: 'audiobookdb', title: 'The Martian' } }, res)
+        sinon.assert.calledWithExactly(res.status, status)
+        sinon.assert.calledWithExactly(res.json, {
+          error: failure.message,
+          code,
+          ...(failure.retryAfter !== undefined ? { retryAfter: 42 } : {})
+        })
+        if (failure.retryAfter !== undefined) sinon.assert.calledWithExactly(res.set, 'Retry-After', '42')
+        else sinon.assert.notCalled(res.set)
+      })
+    })
+  })
+
   describe('findBooks', () => {
     /** @type {sinon.SinonStub} */
     let searchStub
@@ -56,6 +85,11 @@ describe('SearchController', () => {
       const fakeReq = { query }
       const fakeRes = {
         json: sinon.spy(),
+        headers: {},
+        set(name, value) {
+          this.headers[name] = value
+          return this
+        },
         status(status) {
           this.statusCode = status
           return this
@@ -63,9 +97,35 @@ describe('SearchController', () => {
       }
       return Promise.resolve(SearchController.findBooks.bind(apiRouter)(fakeReq, fakeRes)).then(() => ({
         statusCode: fakeRes.statusCode || null,
+        headers: fakeRes.headers,
         body: fakeRes.json.firstCall ? fakeRes.json.firstCall.args[0] : null
       }))
     }
+
+    ;[
+      ['audiobookdb_key_required', 503],
+      ['audiobookdb_auth', 502],
+      ['audiobookdb_rate_limited', 429],
+      ['audiobookdb_unavailable', 503]
+    ].forEach(([code, status]) => {
+      it(`returns actionable ${code} failures instead of empty results`, async () => {
+        const error = new AudiobookDBError(code)
+        searchStub.rejects(error)
+        const response = await callFindBooks({ provider: 'audiobookdb', title: 'Foundation' })
+        expect(response.statusCode).to.equal(status)
+        expect(response.body).to.deep.equal({ error: error.message, code })
+        expect(response.headers).to.deep.equal({})
+      })
+    })
+
+    it('returns retry timing in both the JSON and Retry-After header', async () => {
+      const error = new AudiobookDBError('audiobookdb_rate_limited', 42)
+      searchStub.rejects(error)
+      const response = await callFindBooks({ provider: 'audiobookdb', title: 'Foundation' })
+      expect(response.statusCode).to.equal(429)
+      expect(response.body).to.deep.equal({ error: error.message, code: error.code, retryAfter: 42 })
+      expect(response.headers).to.deep.equal({ 'Retry-After': '42' })
+    })
 
     it('forwards an explicit ASIN as the asin argument for audiobookdb', async () => {
       await callFindBooks({ provider: 'audiobookdb', title: 'Foundation', asin: 'B0TESTASIN', id: libraryItemId })

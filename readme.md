@@ -31,7 +31,10 @@ Audiobookshelf is a self-hosted audiobook and podcast server.
 - Progressive Web App (PWA)
 - Chromecast support on the web app and android app
 - Fetch metadata and cover art from several sources
-- Match audiobooks and find cover art with [AudiobookDB](https://audiobookdb.org) (set `AUDIOBOOKDB_API_KEY` for a higher API quota)
+- Match audiobooks and find cover art with [AudiobookDB](https://audiobookdb.org) (requires a server-side account `AUDIOBOOKDB_API_KEY`). Local scans read files and tags. Matching imports the selected recording’s publisher credits and release date when AudiobookDB supplies them. It does not replace chapter timing. Optional scan cover lookup fetches covers only. When Quick Match retries a subtitled search without an author, it tries the full title first. Retries within a match reuse catalog responses. Library-wide and selected-book AudiobookDB matches pause when the catalog rate limit is reached. The task shows the resume time in UTC and can be canceled while paused. Audiobookshelf saves progress after each book and resumes pending work after a restart. An abrupt stop can replay the book that was in progress.
+- In Edit Author, choose Audnexus or AudiobookDB before running Quick Match. AudiobookDB matches an exact name or person ID. It saves the person ID and biography and fills a missing portrait or Audible author ASIN when the catalog supplies one. It leaves the author name and any existing ASIN unchanged. If names are ambiguous, enter the AudiobookDB person ID.
+- On the Authors page, choose AudiobookDB and select Match All Authors to match the current library. Keep the tab open. The run reports missing and ambiguous matches and stops if the catalog reaches its rate limit.
+- Manual Match and Quick Match can fill a missing series description from AudiobookDB when the catalog supplies one. Existing descriptions stay unchanged. Open the series page to read the description.
 - Chapter editor and chapter lookup (using [Audnexus API](https://audnex.us/))
 - Merge your audio files into a single m4b
 - Embed metadata and cover image into your audio files

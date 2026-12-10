@@ -1,9 +1,21 @@
 const http = require('http')
 const AudiobookDB = require('../../../server/providers/AudiobookDB')
+const AudiobookDBError = require('../../../server/providers/AudiobookDBError')
 const bookFinder = require('../../../server/finders/BookFinder')
 const Logger = require('../../../server/Logger')
 const { expect } = require('chai')
 const sinon = require('sinon')
+
+async function expectProviderFailure(promise, code) {
+  try {
+    await promise
+    expect.fail('Expected an AudiobookDB provider failure')
+  } catch (error) {
+    expect(error).to.be.instanceOf(AudiobookDBError)
+    expect(error.code).to.equal(code)
+    return error
+  }
+}
 
 // BookDTO shape from GET /books/{id}: genres/tags are {id,title}, releases are
 // BookReleaseRef entries that carry isbn when the release has one and omit it
@@ -21,13 +33,19 @@ const bookWithReleases = {
   genres: [{ id: 'g1', title: 'Science' }],
   tags: [{ id: 't1', title: 'Astronomy' }],
   people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Andy Weir' } }],
-  series: [{ ordinal: '3', position: { value: '3', label: '3' }, series: { id: 's1', title: 'Mars' } }],
+  series: [
+    {
+      ordinal: '3',
+      position: { value: '3', label: '3' },
+      series: { id: 'MarCerie4944', title: 'Mars', description: '**Mars** is a *series* with [books](https://example.com).' }
+    }
+  ],
   releases: [
     {
       id: 'dPL9fC7YnK8X',
       duration: '10:53:35',
       releaseDate: '2013-03-22T00:00:00Z',
-      publisher: { id: 'pub1', name: 'Podium Publishing' },
+      publishers: [{ id: 'pub1', name: 'Podium Publishing', position: 0, creditedName: 'Podium Publishing' }],
       language: { name: 'English' },
       people: [{ role: { name: 'Narrator' }, person: { id: 'n1', name: 'R.C. Bray' } }],
       external: [{ id: 'e1', itemId: 'B00B5HZGUG', category: { title: 'Audible' } }],
@@ -37,7 +55,7 @@ const bookWithReleases = {
       id: 'RAffFyqchypK',
       duration: '10:59:29',
       releaseDate: '2014-09-09T00:00:00Z',
-      publisher: { id: 'pub2', name: 'Audible Studios' },
+      publishers: [{ id: 'pub2', name: 'Audible Studios', position: 0 }],
       language: { name: 'English' },
       people: [{ role: { name: 'Narrator' }, person: { id: 'n2', name: 'Wil Wheaton' } }],
       images: [{ id: 'img1', url: 'https://cdn.audiobookdb.org/rel2cover' }]
@@ -67,14 +85,19 @@ const includeSuffix = '?include=releasesExternal,people,series,genres,tags,exter
 describe('AudiobookDB', () => {
   let provider
   let requestStub
+  let previousApiKey
 
   beforeEach(() => {
+    previousApiKey = process.env.AUDIOBOOKDB_API_KEY
+    process.env.AUDIOBOOKDB_API_KEY = 'test-account-key'
     provider = new AudiobookDB()
     requestStub = sinon.stub(provider, '_request')
     requestStub.resolves(null)
   })
 
   afterEach(() => {
+    if (previousApiKey === undefined) delete process.env.AUDIOBOOKDB_API_KEY
+    else process.env.AUDIOBOOKDB_API_KEY = previousApiKey
     sinon.restore()
   })
 
@@ -124,7 +147,14 @@ describe('AudiobookDB', () => {
         expect(c.author).to.equal('Andy Weir')
         expect(c.genres).to.deep.equal(['Science'])
         expect(c.tags).to.deep.equal(['Astronomy'])
-        expect(c.series).to.deep.equal([{ series: 'Mars', sequence: '3' }])
+        expect(c.series).to.deep.equal([
+          {
+            series: 'Mars',
+            sequence: '3',
+            audiobookDBSeriesId: 'MarCerie4944',
+            description: 'Mars is a series with books.'
+          }
+        ])
       }
     })
 
@@ -133,13 +163,29 @@ describe('AudiobookDB', () => {
       expect(a.narrator).to.equal('R.C. Bray')
       expect(a.publisher).to.equal('Podium Publishing')
       expect(a.publishedYear).to.equal('2013')
+      expect(a.publishedDate).to.equal('2013-03-22')
       expect(a.language).to.equal('English')
       expect(a.duration).to.equal(654)
 
       expect(b.narrator).to.equal('Wil Wheaton')
       expect(b.publisher).to.equal('Audible Studios')
       expect(b.publishedYear).to.equal('2014')
+      expect(b.publishedDate).to.equal('2014-09-09')
       expect(b.duration).to.equal(659)
+    })
+
+    it('keeps multiple publishers in credit order and uses the recorded imprint', () => {
+      const [candidate] = provider.buildCandidates({
+        id: 'b1',
+        releases: [{
+          id: 'r1',
+          publishers: [
+            { id: 'p1', name: 'Podium Audio', position: 0, creditedName: 'Podium Publishing' },
+            { id: 'p2', name: 'Another Publisher', position: 1 }
+          ]
+        }]
+      })
+      expect(candidate.publisher).to.equal('Podium Publishing, Another Publisher')
     })
 
     it('maps ASIN and ISBN from the release ref', () => {
@@ -237,7 +283,7 @@ describe('AudiobookDB', () => {
         expect(c[key]).to.not.equal('')
         expect(c[key]).to.not.deep.equal([])
       }
-      for (const key of ['author', 'narrator', 'publisher', 'publishedYear', 'language', 'duration', 'cover', 'genres', 'tags', 'series', 'subtitle', 'description', 'asin', 'isbn']) {
+      for (const key of ['author', 'narrator', 'publisher', 'publishedYear', 'publishedDate', 'language', 'duration', 'cover', 'genres', 'tags', 'series', 'subtitle', 'description', 'asin', 'isbn']) {
         expect(c, key).to.not.have.property(key)
       }
     })
@@ -247,6 +293,26 @@ describe('AudiobookDB', () => {
         id: 'b1',
         title: 'T',
         series: [{ series: { title: 'Mars' }, ordinal: undefined, position: undefined }]
+      })
+      expect(candidates[0].series).to.deep.equal([{ series: 'Mars' }])
+    })
+
+    it('converts a Markdown series description to plain text', () => {
+      const candidates = provider.buildCandidates({
+        id: 'b1',
+        title: 'T',
+        series: [{ series: { id: 'MarCerie4944', title: 'Mars', description: '## Mars\n\nA **bold** series.' } }]
+      })
+      expect(candidates[0].series).to.deep.equal([
+        { series: 'Mars', audiobookDBSeriesId: 'MarCerie4944', description: 'Mars\nA bold series.' }
+      ])
+    })
+
+    it('omits a blank description and an invalid series ID', () => {
+      const candidates = provider.buildCandidates({
+        id: 'b1',
+        title: 'T',
+        series: [{ series: { id: 'not-a-nanoid', title: 'Mars', description: '   ' } }]
       })
       expect(candidates[0].series).to.deep.equal([{ series: 'Mars' }])
     })
@@ -555,6 +621,73 @@ describe('AudiobookDB', () => {
       expect(bookRequests).to.have.length(5)
     })
 
+    it('preserves a plausible same-title competitor beyond the hydration cap as unexamined', async () => {
+      // The API can return up to 10 hits but only five are hydrated. A hit
+      // past the cap whose title exactly equals the query is a plausible
+      // competing work: it must survive as a work-level candidate flagged
+      // `unexamined`, so downstream work-id uniqueness cannot treat the
+      // surviving hydrated subset as certainty. Unrelated beyond-cap titles
+      // are not ambiguity and stay dropped.
+      const exact = { id: 'ANDORRAWORK1', title: 'Andorra', people: [{ role: { name: 'Author' }, person: { name: 'Devon C. Ford' } }] }
+      const unrelated = { id: 'OTHERWORK9', title: 'Andorra Sector', people: [{ role: { name: 'Author' }, person: { name: 'Devon C. Ford' } }] }
+      const filler = Array.from({ length: 5 }, (_, i) => ({ id: `filler${i}`, title: `Filler ${i}`, people: [{ role: { name: 'Author' }, person: { name: 'Devon C. Ford' } }] }))
+      requestStub.withArgs('/search', 'POST', sinon.match.object, sinon.match.number).resolves([...filler, exact, unrelated])
+      requestStub.withArgs(sinon.match(/^\/books\/filler/), 'GET', null, sinon.match.number).callsFake((path) => {
+        const id = path.split('/')[2].split('?')[0]
+        return Promise.resolve({ id, title: `Filler ${id.slice(-1)}`, releases: [{ id: `rel-${id}` }] })
+      })
+
+      const results = await provider.search('Andorra', 'devon c ford')
+      const competitors = results.filter((c) => c.unexamined)
+      expect(competitors).to.have.length(1)
+      expect(competitors[0].id).to.equal(exact.id)
+      expect(competitors[0].title).to.equal('Andorra')
+      // No detail request was ever made for the preserved competitor.
+      const bookRequests = requestStub
+        .getCalls()
+        .map((c) => c.args[0])
+        .filter((p) => String(p).startsWith('/books/'))
+      expect(bookRequests.some((p) => String(p).includes(exact.id))).to.equal(false)
+      expect(bookRequests.some((p) => String(p).includes(unrelated.id))).to.equal(false)
+    })
+
+    it('drops an unexamined competitor of a work already hydrated', async () => {
+      // A past-cap hit of a work the call DID examine adds no ambiguity:
+      // its book id already appears among the examined candidates, so it
+      // must not be duplicated as a second witness.
+      const hit = { id: 'MARTIAN1', title: 'The Martian', people: [{ role: { name: 'Author' }, person: { name: 'Andy Weir' } }] }
+      const martianDetail = { ...hit, releases: [{ id: 'relM', duration: '01:00:00' }] }
+      const filler = Array.from({ length: 4 }, (_, i) => ({ id: `filler${i}`, title: `Filler ${i}`, people: [{ role: { name: 'Author' }, person: { name: 'Andy Weir' } }] }))
+      // MARTIAN1 is examined (first hit); its duplicate ranks past the cap.
+      requestStub.withArgs('/search', 'POST', sinon.match.object, sinon.match.number).resolves([hit, ...filler, hit])
+      requestStub.withArgs(sinon.match(/^\/books\/filler/), 'GET', null, sinon.match.number).callsFake((path) => {
+        const id = path.split('/')[2].split('?')[0]
+        return Promise.resolve({ id, title: `F${id}`, releases: [{ id: `rel-${id}` }] })
+      })
+      requestStub.withArgs(`/books/MARTIAN1${includeSuffix}`, 'GET', null, sinon.match.number).resolves(martianDetail)
+
+      const results = await provider.search('The Martian', 'Andy Weir')
+      expect(results.filter((c) => c.unexamined)).to.deep.equal([])
+      const martianCandidates = results.filter((c) => c.id === 'MARTIAN1')
+      expect(martianCandidates).to.have.length(1)
+      expect(martianCandidates[0].releaseId).to.equal('relM')
+    })
+
+    it('preserves a same-title competitor whose hydration exhausts the deadline', async () => {
+      const clock = sinon.useFakeTimers({ now: Date.parse('2026-01-01T00:00:00Z') })
+      const first = { id: 'examined', title: 'Andorra' }
+      const competitor = { id: 'timed-out', title: 'Andorra' }
+      requestStub.withArgs('/search', 'POST', sinon.match.object, sinon.match.number).resolves([first, competitor])
+      requestStub.withArgs(`/books/examined${includeSuffix}`, 'GET', null, sinon.match.number).resolves(first)
+      requestStub.withArgs(`/books/timed-out${includeSuffix}`, 'GET', null, sinon.match.number).callsFake(() => {
+        clock.tick(10000)
+        return Promise.resolve(null)
+      })
+
+      const results = await provider.search('Andorra', '', null, 10000)
+      expect(results).to.deep.equal([first, { ...competitor, unexamined: true }])
+    })
+
     it('keeps fulfilled candidates and stops hydrating when the aggregate deadline exhausts', () => {
       const clock = sinon.useFakeTimers({ now: Date.parse('2026-01-01T00:00:00Z') })
       requestStub.withArgs('/search', 'POST', sinon.match.object, sinon.match.number).resolves([
@@ -575,19 +708,18 @@ describe('AudiobookDB', () => {
       })
     })
 
-    it('resolves by the deadline even when the throttle queue would not run the request', async () => {
+    it('resolves by the deadline even when the limiter queue would not run the request', async () => {
       const clock = sinon.useFakeTimers({ now: Date.parse('2026-01-01T00:00:00Z') })
       // The beforeEach stub intercepts _request; this test must exercise the
-      // real throttle/deadline implementation, not the stub's echo.
+      // real limiter/deadline implementation, not the stub's echo.
       requestStub.restore()
       const captured = []
       provider.limiter = (fn) => {
         captured.push(fn)
-        // p-throttle returns a throttled function (not a promise); _request
-        // invokes it. The throttled call enqueues and never settles here, so
-        // the queued closure is never invoked, no request is issued, and only
-        // the deadline timer resolves the request.
-        return () => new Promise(() => {})
+        // A queue that enqueues and never invokes the closure must still let
+        // the per-call deadline timer settle the request; the slot promise
+        // itself never settles.
+        return new Promise(() => {})
       }
       const started = Date.now()
       const pending = provider._request('/search', 'POST', { q: 'x' }, started + 500)
@@ -600,9 +732,30 @@ describe('AudiobookDB', () => {
       expect(await captured[0]()).to.equal(null)
     })
 
-    it('returns an empty array when search returns an error', async () => {
-      requestStub.resolves(null)
-      expect(await provider.search('The Martian', 'Andy Weir')).to.deep.equal([])
+    it('propagates provider failures without trying another search', async () => {
+      requestStub.rejects(new AudiobookDBError('audiobookdb_rate_limited', 60))
+      await expectProviderFailure(provider.search('The Martian', 'Andy Weir'), 'audiobookdb_rate_limited')
+      sinon.assert.calledOnce(requestStub)
+    })
+    ;['I', 'It'].forEach((title) => {
+      it(`searches and hydrates short title "${title}" using its indexed author`, async () => {
+        const people = [{ role: { name: 'Author' }, person: { name: 'Stephen King' } }]
+        requestStub.withArgs('/search', 'POST', { q: `${title} Stephen King`, type: 'books' }, sinon.match.number).resolves([
+          { id: 'SHORTBOOK1', title, people },
+          { id: 'WRONGAUTHOR', title, people: [{ role: { name: 'Author' }, person: { name: 'Other Writer' } }] }
+        ])
+        requestStub.withArgs(`/books/SHORTBOOK1${includeSuffix}`, 'GET', null, sinon.match.number).resolves({
+          id: 'SHORTBOOK1',
+          title,
+          people,
+          releases: [{ id: 'SHORTRELEASE1', duration: '10:00:00' }]
+        })
+
+        const results = await provider.search(title, 'Stephen King')
+        expect(results).to.have.length(1)
+        expect(results[0]).to.include({ title, author: 'Stephen King', releaseId: 'SHORTRELEASE1' })
+        expect(requestStub.getCalls().map((call) => call.args[0])).to.deep.equal(['/search', `/books/SHORTBOOK1${includeSuffix}`])
+      })
     })
 
     it('returns an empty array for a title that is too short with no author', async () => {
@@ -726,7 +879,7 @@ describe('AudiobookDB', () => {
         candidates.forEach((c) => expect(c).to.not.have.property('abridged'))
       })
 
-      it('omits the published year when the release date is invalid', () => {
+      it('omits the publication date and year when the release date is invalid', () => {
         const book = {
           id: 'BADYEAR123',
           title: 'Bad Year',
@@ -735,6 +888,7 @@ describe('AudiobookDB', () => {
         const candidates = provider.buildCandidates(book)
         expect(candidates).to.have.length(1)
         expect(candidates[0]).to.not.have.property('publishedYear')
+        expect(candidates[0]).to.not.have.property('publishedDate')
       })
     })
 
@@ -761,6 +915,16 @@ describe('AudiobookDB', () => {
         expect(provider.bookAuthorsContain(bookWith(['Андрей Платонов']), ['андрей'])).to.equal(true)
       })
 
+      it('preserves meaningful single-character non-Latin tokens', () => {
+        // A one-character CJK token is a real name (surname), never a Latin
+        // initial: 莫 言 must match itself, and the distinguishing surnames
+        // 金 vs 朴 must not cross-match. Latin initial tolerance is intact.
+        expect(provider.bookAuthorsContain(bookWith(['莫 言']), ['莫 言'])).to.equal(true)
+        expect(provider.bookAuthorsContain(bookWith(['金 仁淑']), ['金 仁淑'])).to.equal(true)
+        expect(provider.bookAuthorsContain(bookWith(['金 仁淑']), ['朴 仁淑'])).to.equal(false)
+        expect(provider.bookAuthorsContain(bookWith(['Devon C. Ford']), ['devon c ford'])).to.equal(true)
+      })
+
       it('rejects unrelated author names', () => {
         expect(provider.bookAuthorsContain(bookWith(['Andy Weir']), ['kate reading'])).to.equal(false)
         expect(provider.bookAuthorsContain(bookWith(['Kate Reading']), ['kate reeding'])).to.equal(false)
@@ -783,11 +947,42 @@ describe('AudiobookDB', () => {
     })
 
     it('logs an API failure when the request errors', async () => {
-      provider.limiter = (fn) => () => fn()
+      provider.limiter = (fn) => fn()
       // Port 1 is closed on loopback: a real transport failure (ECONNREFUSED).
       provider.baseUrl = 'http://127.0.0.1:1/api'
-      expect(await provider._request('/search', 'POST', { q: 'x' })).to.equal(null)
-      sinon.assert.calledWithMatch(errorStub, '[AudiobookDB] POST /search request error')
+      await expectProviderFailure(provider._request('/search', 'POST', { q: 'x' }), 'audiobookdb_unavailable')
+      sinon.assert.calledWithMatch(errorStub, '[AudiobookDB] request failed: audiobookdb_unavailable')
+    })
+    ;[undefined, '', '   ', 'anonymous'].forEach((key) => {
+      it(`requires an account key before queueing an API request (${JSON.stringify(key)})`, async () => {
+        if (key === undefined) delete process.env.AUDIOBOOKDB_API_KEY
+        else process.env.AUDIOBOOKDB_API_KEY = key
+        const limiter = sinon.spy(provider, 'limiter')
+        await expectProviderFailure(provider.search('The Martian', 'Andy Weir'), 'audiobookdb_key_required')
+        sinon.assert.notCalled(limiter)
+      })
+    })
+    ;[401, 403, 429, 500, 503].forEach((status) => {
+      it(`propagates HTTP ${status} without anonymous fallback or further API calls`, async () => {
+        provider.limiter = (fn) => fn()
+        const keys = []
+        const server = http.createServer((req, res) => {
+          keys.push(req.headers['x-api-key'])
+          res.writeHead(status, { 'Content-Type': 'application/json', 'Retry-After': '31' })
+          res.end(JSON.stringify({ message: 'unsafe upstream text test-account-key' }))
+        })
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+        provider.baseUrl = `http://127.0.0.1:${server.address().port}/api`
+        try {
+          const code = status === 401 || status === 403 ? 'audiobookdb_auth' : status === 429 ? 'audiobookdb_rate_limited' : 'audiobookdb_unavailable'
+          const error = await expectProviderFailure(provider.search('The Martian', 'Andy Weir'), code)
+          expect(keys).to.deep.equal(['test-account-key'])
+          expect(error.message).not.to.include('test-account-key')
+          if (status === 429) expect(error.retryAfter).to.equal(31)
+        } finally {
+          await new Promise((resolve) => server.close(resolve))
+        }
+      })
     })
 
     it('does not log a genuine empty hit list as an error', async () => {
@@ -798,7 +993,7 @@ describe('AudiobookDB', () => {
 
     it('logs a 404 on the exact-ASIN endpoint as an expected identifier miss, not an error', async () => {
       const debugStub = sinon.stub(Logger, 'debug')
-      provider.limiter = (fn) => () => fn()
+      provider.limiter = (fn) => fn()
       const server = http.createServer((req, res) => {
         res.writeHead(404, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ message: 'not found' }))
@@ -815,9 +1010,30 @@ describe('AudiobookDB', () => {
         debugStub.restore()
       }
     })
+    ;[false, true].forEach((hasSurvivingBook) => {
+      it(`skips a removed book during hydration${hasSurvivingBook ? ' and preserves other recordings' : ' without reporting an outage'}`, async () => {
+        provider.limiter = (fn) => fn()
+        const server = http.createServer((req, res) => {
+          req.resume()
+          const missing = req.url.startsWith('/api/books/removed-book?')
+          res.writeHead(missing ? 404 : 200, { 'Content-Type': 'application/json' })
+          const hits = [{ ...searchHits[0], id: 'removed-book' }, ...(hasSurvivingBook ? searchHits : [])]
+          res.end(JSON.stringify(req.url === '/api/search' ? hits : missing ? { message: 'not found' } : bookWithReleases))
+        })
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+        provider.baseUrl = `http://127.0.0.1:${server.address().port}/api`
+        try {
+          const results = await provider.search('The Martian', 'Andy Weir')
+          expect(results.map((candidate) => candidate.releaseId)).to.deep.equal(hasSurvivingBook ? ['dPL9fC7YnK8X', 'RAffFyqchypK'] : [])
+          sinon.assert.notCalled(errorStub)
+        } finally {
+          await new Promise((resolve) => server.close(resolve))
+        }
+      })
+    })
 
-    it('still logs 404s outside the exact-ASIN endpoint as API errors', async () => {
-      provider.limiter = (fn) => () => fn()
+    it('reports a missing search endpoint as a provider failure', async () => {
+      provider.limiter = (fn) => fn()
       const server = http.createServer((req, res) => {
         res.writeHead(404, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ message: 'not found' }))
@@ -825,26 +1041,92 @@ describe('AudiobookDB', () => {
       await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
       provider.baseUrl = `http://127.0.0.1:${server.address().port}/api`
       try {
-        // POST /search 404 is not an identifier miss: it is a server failure.
-        expect(await provider._request('/search', 'POST', { q: 'x' })).to.equal(null)
-        sinon.assert.calledWithMatch(errorStub, '[AudiobookDB] POST /search request error')
-
-        // The same miss on a non-identifier GET is also logged as an error.
-        expect(await provider._request('/books/NOPE', 'GET', null, Date.now() + 5000)).to.equal(null)
-        sinon.assert.calledWithMatch(errorStub, '[AudiobookDB] GET /books/NOPE request error')
+        await expectProviderFailure(provider.search('The Martian', 'Andy Weir'), 'audiobookdb_unavailable')
+        sinon.assert.calledOnce(errorStub)
       } finally {
         await new Promise((resolve) => server.close(resolve))
       }
     })
 
     it('still logs transport failures on the exact-ASIN endpoint as API errors', async () => {
-      provider.limiter = (fn) => () => fn()
+      provider.limiter = (fn) => fn()
       // Port 1 is closed on loopback: a real transport failure (ECONNREFUSED),
       // which must not be swallowed by the expected-miss 404 handling.
       provider.baseUrl = 'http://127.0.0.1:1/api'
-      const results = await provider.search('The Martian', 'Andy Weir', 'B00EXTLNK7')
-      expect(results).to.deep.equal([])
-      sinon.assert.calledWithMatch(errorStub, '[AudiobookDB] GET /audiobooks/external/audible/B00EXTLNK7 request error')
+      await expectProviderFailure(provider.search('The Martian', 'Andy Weir', 'B00EXTLNK7'), 'audiobookdb_unavailable')
+      sinon.assert.calledWithMatch(errorStub, '[AudiobookDB] request failed: audiobookdb_unavailable')
+    })
+  })
+
+  describe('Retry-After', () => {
+    it('accepts numeric seconds and HTTP dates', () => {
+      sinon.useFakeTimers({ now: Date.parse('2026-01-01T00:00:00Z') })
+      expect(AudiobookDBError.fromResponse({ status: 429, headers: { 'retry-after': '12' } }).retryAfter).to.equal(12)
+      expect(AudiobookDBError.fromResponse({ status: 429, headers: { 'retry-after': 'Thu, 01 Jan 2026 00:01:00 GMT' } }).retryAfter).to.equal(60)
+    })
+    ;[undefined, '', '-1', 'Infinity', 'NaN', 'nonsense', ['12']].forEach((header) => {
+      it(`omits invalid retry timing ${JSON.stringify(header)}`, () => {
+        expect(AudiobookDBError.fromResponse({ status: 429, headers: { 'retry-after': header } })).not.to.have.property('retryAfter')
+      })
+    })
+
+    describe('resumeAt', () => {
+      let clock
+      const now = Date.parse('2026-01-01T12:00:00Z')
+
+      beforeEach(() => {
+        clock = sinon.useFakeTimers({ now })
+      })
+
+      afterEach(() => {
+        clock.restore()
+      })
+
+      it('resumes after a short Retry-After window', () => {
+        const error = AudiobookDBError.fromResponse({ status: 429, headers: { 'retry-after': '12' } })
+        expect(error.retryAfter).to.equal(12)
+        expect(error.resumeAt).to.equal(now + 12 * 1000)
+      })
+
+      it('resumes at the next UTC midnight when the daily budget is exhausted (JSON:API detail)', () => {
+        const error = AudiobookDBError.fromResponse({
+          status: 429,
+          headers: { 'x-ratelimit-budget': '0', 'x-ratelimit-period': 'daily' },
+          data: { errors: [{ status: '429', detail: 'daily budget exceeded' }] }
+        })
+        expect(error).not.to.have.property('retryAfter')
+        expect(error.resumeAt).to.equal(Date.parse('2026-01-02T00:00:00Z'))
+      })
+
+      it('resumes at the next UTC midnight when the daily budget is exhausted (headers only)', () => {
+        const error = AudiobookDBError.fromResponse({
+          status: 429,
+          headers: { 'x-ratelimit-budget': '0', 'x-ratelimit-period': 'daily' }
+        })
+        expect(error.resumeAt).to.equal(Date.parse('2026-01-02T00:00:00Z'))
+      })
+
+      it('resumes at the RateLimit-Reset time when it is a future unix second', () => {
+        const reset = Math.floor((now + 90 * 1000) / 1000)
+        const error = AudiobookDBError.fromResponse({ status: 429, headers: { 'ratelimit-reset': String(reset) } })
+        expect(error.resumeAt).to.equal(reset * 1000)
+      })
+
+      it('falls back to 60 seconds for a malformed 429 with no timing signal', () => {
+        const error = AudiobookDBError.fromResponse({ status: 429, headers: { 'ratelimit-reset': 'garbage' } })
+        expect(error).not.to.have.property('retryAfter')
+        expect(error.resumeAt).to.equal(now + 60 * 1000)
+      })
+
+      it('ignores a past RateLimit-Reset and falls back to 60 seconds', () => {
+        const error = AudiobookDBError.fromResponse({ status: 429, headers: { 'ratelimit-reset': String(Math.floor(now / 1000) - 10) } })
+        expect(error.resumeAt).to.equal(now + 60 * 1000)
+      })
+
+      it('does not set resumeAt on direct constructor calls or non-rate-limit errors', () => {
+        expect(new AudiobookDBError('audiobookdb_rate_limited', 60)).not.to.have.property('resumeAt')
+        expect(AudiobookDBError.fromResponse({ status: 500 })).not.to.have.property('resumeAt')
+      })
     })
   })
 
@@ -853,9 +1135,11 @@ describe('AudiobookDB', () => {
 
     beforeEach(() => {
       provider = new AudiobookDB()
-      provider.limiter = (fn) => {
-        // A never-settling in-flight request simulates a slow server.
-        return () => new Promise(() => {})
+      provider.limiter = () => {
+        // A slot that never hands off (queue never runs the closure) with a
+        // promise that never settles: only the deadline timer can end the
+        // call, and no request is ever issued.
+        return new Promise(() => {})
       }
     })
 
@@ -863,7 +1147,7 @@ describe('AudiobookDB', () => {
       sinon.restore()
     })
 
-    it('aborts the in-flight request when the deadline expires', async () => {
+    it('settles a queued request when the deadline expires before the limiter invokes it', async () => {
       const clock = sinon.useFakeTimers({ now: Date.parse('2026-01-01T00:00:00Z') })
       const pending = provider._request('/search', 'POST', { q: 'x' }, Date.now() + 250)
       clock.tick(250)
@@ -896,11 +1180,24 @@ describe('BookFinder audiobookdb dispatch', () => {
     sinon.restore()
   })
 
-  it('runs the audiobookdb provider on dispatch and keeps descriptions sanitized', async () => {
-    searchStub.resolves([{ title: 'The Martian', author: 'Andy Weir', description: '<script>bad</script><p>ok</p>' }])
+  it('propagates provider failures without fuzzy or anonymous fallback', async () => {
+    searchStub.rejects(new AudiobookDBError('audiobookdb_rate_limited', 60))
+    await expectProviderFailure(bookFinder.search(null, 'audiobookdb', 'The Martian', 'Andy Weir', null, null, { maxFuzzySearches: 5 }), 'audiobookdb_rate_limited')
+    sinon.assert.calledOnce(searchStub)
+    sinon.assert.notCalled(audnexusStub)
+  })
+
+  it('renders the catalog Markdown as sanitized HTML before returning match details', async () => {
+    searchStub.resolves(bookFinder.audiobookdb.buildCandidates({
+      ...bookWithReleases,
+      releases: [],
+      description: 'First **paragraph**.\n\nSecond [paragraph](https://example.com).\n\n<script>bad()</script>'
+    }))
     const results = await bookFinder.search(null, 'audiobookdb', 'The Martian', 'Andy Weir')
     expect(results).to.have.length(1)
-    expect(results[0].description).to.not.include('script>')
+    expect(results[0].description).to.include('<p>First <strong>paragraph</strong>.</p>')
+    expect(results[0].description).to.include('<p>Second <a href="https://example.com">paragraph</a>.</p>')
+    expect(results[0].description).not.to.include('bad()')
     expect(searchStub.firstCall.args.slice(0, 3)).to.deep.equal(['The Martian', 'Andy Weir', undefined])
   })
 
@@ -1012,17 +1309,21 @@ describe('BookFinder audiobookdb dispatch', () => {
 })
 
 // Permanent transport regression: provider.search over a real loopback HTTP
-// server with the real axios stack and the real p-throttle limiter, so a
-// request that never leaves _request (e.g. an uninvoked throttled function
+// server with the real axios stack and the real slot-based limiter, so a
+// request that never leaves _request (e.g. an uninvoked limiter closure
 // settling the Promise.race immediately) returns zero candidates instead of
 // the matched metadata.
 describe('AudiobookDB loopback transport', () => {
   let server
   let provider
   let requests
-  const savedApiKey = process.env.AUDIOBOOKDB_API_KEY
+  let savedApiKey
+  let redirectOrigin
 
   beforeEach(async () => {
+    redirectOrigin = undefined
+    savedApiKey = process.env.AUDIOBOOKDB_API_KEY
+    process.env.AUDIOBOOKDB_API_KEY = 'test-loopback-key'
     requests = []
     server = http.createServer((req, res) => {
       // Exercise the real transport: the provider must send its own
@@ -1057,7 +1358,7 @@ describe('AudiobookDB loopback transport', () => {
               id: matchedReleaseId,
               duration: '10:53:35',
               releaseDate: '2013-03-22T00:00:00Z',
-              publisher: { id: 'pub1', name: 'Podium Publishing' },
+              publishers: [{ id: 'pub1', name: 'Podium Publishing', position: 0, creditedName: 'Podium Publishing' }],
               language: { name: 'English' },
               people: [{ role: { name: 'Narrator' }, person: { id: 'n1', name: 'R.C. Bray' } }],
               external: [{ id: 'e1', itemId: 'B00B5HZGUG', category: { title: 'Audible' } }],
@@ -1073,13 +1374,38 @@ describe('AudiobookDB loopback transport', () => {
         send(200, { ...bookWithReleases, id: 'LOOPBOOK1', matchedReleaseId })
         return
       }
+      if (req.method === 'GET' && norm === '/api/people' && url.searchParams.get('role') === 'Author' && url.searchParams.get('q') === 'Fictional Namesake') {
+        send(200, [
+          { id: 'VAGbtKRzFLcx', name: 'Fictional Namesake' },
+          { id: 'ypMPwXzWXaiX', name: 'FICTIONAL NAMESAKE' }
+        ])
+        return
+      }
+      if (req.method === 'GET' && norm === '/api/people/VAGbtKRzFLcx') {
+        res.writeHead(301, { Location: '/api/people/ypMPwXzWXaiX?include=images,roles,external' })
+        res.end()
+        return
+      }
+      if (req.method === 'GET' && norm === '/api/people/3m9MUBPhxFME') {
+        res.writeHead(301, { Location: `${redirectOrigin}/api/people/ypMPwXzWXaiX?include=images,roles,external` })
+        res.end()
+        return
+      }
+      if (req.method === 'GET' && norm === '/api/people/ypMPwXzWXaiX' && url.searchParams.get('include') === 'images,roles,external') {
+        send(200, {
+          id: 'ypMPwXzWXaiX',
+          description: 'A **complete** biography.',
+          images: [{ url: 'https://cdn.audiobookdb.org/image-key' }],
+          roles: [{ role: { name: 'Narrator' } }, { role: { name: 'Author' } }],
+          external: [{ category: { title: 'Audible' }, itemId: 'b00g0wyw92' }, { category: { title: 'ISNI' }, itemId: '000000043050228X' }]
+        })
+        return
+      }
       send(404, { message: 'not found' })
     })
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
     provider = new AudiobookDB()
     provider.baseUrl = `http://127.0.0.1:${server.address().port}/api`
-    if (savedApiKey === undefined) delete process.env.AUDIOBOOKDB_API_KEY
-    else process.env.AUDIOBOOKDB_API_KEY = savedApiKey
   })
 
   afterEach(async () => {
@@ -1088,7 +1414,44 @@ describe('AudiobookDB loopback transport', () => {
     else process.env.AUDIOBOOKDB_API_KEY = savedApiKey
   })
 
-  it('returns the matched recording from a real local API over real axios and p-throttle', async () => {
+  it('does not choose between authors with the same exact name', async () => {
+    expect(await provider.findAuthorByName('Fictional Namesake')).to.deep.equal({ ambiguous: true })
+    expect(requests).to.deep.equal(['GET /api/people'])
+  })
+
+  it('resolves an exact merged person to the canonical author with biography and portrait', async () => {
+    expect(await provider.findAuthorById('VAGbtKRzFLcx')).to.deep.equal({
+      personId: 'ypMPwXzWXaiX',
+      description: 'A complete biography.',
+      image: 'https://cdn.audiobookdb.org/image-key/large.jpg',
+      asin: 'B00G0WYW92'
+    })
+    expect(requests).to.deep.equal(['GET /api/people/VAGbtKRzFLcx', 'GET /api/people/ypMPwXzWXaiX'])
+  })
+
+  it('does not forward the catalog key to another origin after a person redirect', async () => {
+    let unexpectedRequests = 0
+    const other = http.createServer((_req, res) => {
+      unexpectedRequests++
+      res.writeHead(404).end()
+    })
+    await new Promise((resolve) => other.listen(0, '127.0.0.1', resolve))
+    redirectOrigin = `http://127.0.0.1:${other.address().port}`
+    try {
+      let failure
+      try {
+        await provider.findAuthorById('3m9MUBPhxFME')
+      } catch (error) {
+        failure = error
+      }
+      expect(failure?.code).to.equal('audiobookdb_unavailable')
+      expect(unexpectedRequests).to.equal(0)
+    } finally {
+      await new Promise((resolve) => other.close(resolve))
+    }
+  })
+
+  it('returns the matched recording from a real local API over real axios and the slot limiter', async () => {
     const results = await provider.search('The Martian', 'Andy Weir')
     expect(results).to.have.length(1)
     const [candidate] = results
@@ -1096,6 +1459,7 @@ describe('AudiobookDB loopback transport', () => {
     expect(candidate.releaseId).to.equal(matchedReleaseId)
     expect(candidate.author).to.equal('Andy Weir')
     expect(candidate.narrator).to.equal('R.C. Bray')
+    expect(candidate.publisher).to.equal('Podium Publishing')
     expect(candidate.asin).to.equal('B00B5HZGUG')
     expect(candidate.isbn).to.equal('9781927628591')
     expect(candidate.cover).to.equal(
@@ -1104,11 +1468,38 @@ describe('AudiobookDB loopback transport', () => {
     expect(requests).to.deep.equal(['POST /api/search', 'GET /api/books/LOOPBOOK1'])
   })
 
+  it('reuses title lookups and book detail across retries, but not across matches', async () => {
+    const stub = sinon.stub(bookFinder, 'audiobookdb').value(provider)
+    try {
+      const search = () => bookFinder.search(null, 'audiobookdb', 'The Martian - Unabridged', 'Andy Weir', null, null, { quickMatch: true, maxFuzzySearches: 2 })
+      const expectedRequests = ['POST /api/search', 'GET /api/books/LOOPBOOK1', 'POST /api/search']
+      const first = await search()
+      expect(first.map((match) => match.releaseId)).to.deep.equal([matchedReleaseId])
+      expect(requests).to.deep.equal(expectedRequests)
+      const second = await search()
+      expect(second.map((match) => match.releaseId)).to.deep.equal([matchedReleaseId])
+      expect(requests).to.deep.equal([...expectedRequests, ...expectedRequests])
+    } finally {
+      stub.restore()
+    }
+  })
+
+  it('recovers fresh transport after concurrent queued requests expire without using their quota', async () => {
+    await provider._request('/search', 'POST', { q: 'prime' })
+    const expired = Array.from({ length: 30 }, () => provider._request('/search', 'POST', { q: 'expired' }, Date.now() + 50))
+    const fresh = provider._request('/search', 'POST', { q: 'fresh' }, Date.now() + 1500)
+
+    expect(await Promise.all(expired)).to.deep.equal(Array(30).fill(null))
+    expect(await fresh).to.deep.equal(searchHits.map((hit) => ({ ...hit, id: 'LOOPBOOK1' })))
+    expect(requests).to.deep.equal(['POST /api/search', 'POST /api/search'])
+  })
+
   it('resolves an explicit ASIN exactly and never runs a title search', async () => {
     const results = await provider.search('The Martian', 'Andy Weir', 'B00B5HZGUG')
     expect(results).to.have.length(1)
     expect(results[0].releaseId).to.equal(matchedReleaseId)
     expect(results[0].isbn).to.equal('9781927628591')
+    expect(results[0].publisher).to.equal('Podium Publishing')
     expect(requests).to.deep.equal(['GET /api/audiobooks/external/audible/B00B5HZGUG'])
   })
 

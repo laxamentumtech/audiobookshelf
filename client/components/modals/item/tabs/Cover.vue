@@ -63,9 +63,11 @@
         <ui-btn v-else class="mt-5 ml-1 md:min-w-24" :padding-x="4" type="button" color="bg-error" @click.prevent="cancelCurrentSearch">{{ $strings.ButtonCancel }}</ui-btn>
       </div>
     </form>
+    <widgets-audiobookdb-attribution v-if="!isPodcast && ['audiobookdb', 'all'].includes(provider)" class="mt-3" />
+    <p v-if="searchError" role="alert" class="mt-4 text-error">{{ searchError }}</p>
     <div v-if="hasSearched" class="flex items-center flex-wrap justify-center sm:max-h-80 sm:overflow-y-scroll mt-2 max-w-full">
       <p v-if="searchInProgress && !coversFound.length" class="text-gray-300 py-4">{{ $strings.MessageLoading }}</p>
-      <p v-else-if="!searchInProgress && !coversFound.length" class="text-gray-300 py-4">{{ $strings.MessageNoCoversFound }}</p>
+      <p v-else-if="!searchInProgress && !searchError && !coversFound.length" class="text-gray-300 py-4">{{ $strings.MessageNoCoversFound }}</p>
       <template v-for="cover in coversFound">
         <div :key="cover" class="m-0.5 mb-5 border-2 border-transparent hover:border-yellow-300 cursor-pointer" :class="cover === coverPath ? 'border-yellow-300' : ''" @click="updateCover(cover)">
           <covers-preview-cover :src="cover" :width="80" show-open-new-tab :book-cover-aspect-ratio="bookCoverAspectRatio" />
@@ -110,6 +112,7 @@ export default {
       provider: 'google',
       currentSearchRequestId: null,
       searchInProgress: false,
+      searchError: '',
       socketListenersActive: false
     }
   },
@@ -234,6 +237,7 @@ export default {
       this.selectedFile = file
     },
     init() {
+      this.searchError = ''
       this.showLocalCovers = false
       if (this.coversFound.length && (this.searchTitle !== this.mediaMetadata.title || this.searchAuthor !== this.mediaMetadata.authorName)) {
         this.coversFound = []
@@ -353,13 +357,17 @@ export default {
       if (data.requestId !== this.currentSearchRequestId) return
 
       console.error('[Cover Search] Search error:', data.error)
-      this.$toast.error(this.$strings.ToastCoverSearchFailed)
+      this.searchError = typeof data.error === 'string' ? data.error : this.$strings.ToastCoverSearchFailed
+      this.$toast.error(this.searchError)
       this.searchInProgress = false
       this.currentSearchRequestId = null
     },
     handleProviderError(data) {
       if (data.requestId !== this.currentSearchRequestId) return
 
+      if (data.provider === 'audiobookdb') {
+        this.searchError = typeof data.error === 'string' ? data.error : this.$strings.ToastCoverSearchFailed
+      }
       console.warn(`[Cover Search] Provider ${data.provider} failed:`, data.error)
     },
     handleSearchCancelled(data) {
@@ -406,6 +414,7 @@ export default {
 
       // Clear previous results
       this.coversFound = []
+      this.searchError = ''
       this.hasSearched = true
       this.searchInProgress = true
 

@@ -15,6 +15,7 @@ const uploadPath = require('../utils/uploadPath')
 const { sanitize } = require('../utils/htmlSanitizer')
 
 const TaskManager = require('../managers/TaskManager')
+const AudiobookDBMatchManager = require('../managers/AudiobookDBMatchManager')
 const adminStats = require('../utils/queries/adminStats')
 
 /**
@@ -170,6 +171,12 @@ class MiscController {
     }
 
     res.json(data)
+  }
+
+  async cancelAudiobookDBMatch(req, res) {
+    if (!req.user.isAdminOrUp) return res.sendStatus(403)
+    const cancelled = await AudiobookDBMatchManager.cancel(req.params.id)
+    return res.sendStatus(cancelled ? 204 : 404)
   }
 
   /**

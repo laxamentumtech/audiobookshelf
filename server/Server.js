@@ -40,6 +40,7 @@ const ApiCacheManager = require('./managers/ApiCacheManager')
 const BinaryManager = require('./managers/BinaryManager')
 const ShareManager = require('./managers/ShareManager')
 const LibraryScanner = require('./scanner/LibraryScanner')
+const AudiobookDBMatchManager = require('./managers/AudiobookDBMatchManager')
 
 //Import the main Passport and Express-Session library
 const passport = require('passport')
@@ -453,6 +454,9 @@ class Server {
       })
     }
 
+    SocketAuthority.initialize(this)
+    await AudiobookDBMatchManager.init(this.apiRouter)
+
     const unixSocketPrefix = 'unix/'
     if (this.Host?.startsWith(unixSocketPrefix)) {
       const sockPath = this.Host.slice(unixSocketPrefix.length)
@@ -467,8 +471,6 @@ class Server {
       })
     }
 
-    // Start listening for socket connections
-    SocketAuthority.initialize(this)
   }
 
   async initializeServer(req, res) {
@@ -552,6 +554,7 @@ class Server {
     Logger.info('=== Stopping Server ===')
     Watcher.close()
     Logger.info('[Server] Watcher Closed')
+    await AudiobookDBMatchManager.stop()
     await SocketAuthority.close()
     Logger.info('[Server] Closing HTTP Server')
     await new Promise((resolve) => this.server.close(resolve))

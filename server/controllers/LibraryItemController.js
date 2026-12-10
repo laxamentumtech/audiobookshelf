@@ -15,6 +15,8 @@ const LibraryItemScanner = require('../scanner/LibraryItemScanner')
 const AudioFileScanner = require('../scanner/AudioFileScanner')
 const Scanner = require('../scanner/Scanner')
 const AudiobookDB = require('../providers/AudiobookDB')
+const AudiobookDBError = require('../providers/AudiobookDBError')
+const AudiobookDBMatchManager = require('../managers/AudiobookDBMatchManager')
 
 const RssFeedManager = require('../managers/RssFeedManager')
 const CacheManager = require('../managers/CacheManager')
@@ -557,8 +559,13 @@ class LibraryItemController {
       options.overrideDetails = !!reqBody.overrideDetails
     }
 
-    const matchResult = await Scanner.quickMatchLibraryItem(this, req.libraryItem, options)
-    res.json(matchResult)
+    try {
+      const matchResult = await Scanner.quickMatchLibraryItem(this, req.libraryItem, options)
+      res.json(matchResult)
+    } catch (error) {
+      if (error instanceof AudiobookDBError) return error.sendResponse(res)
+      throw error
+    }
   }
 
   /**
@@ -786,7 +793,7 @@ class LibraryItemController {
     let itemsUpdated = 0
     let itemsUnmatched = 0
 
-    if (!req.body.libraryItemIds?.length) {
+    if (!Array.isArray(req.body?.libraryItemIds) || !req.body.libraryItemIds.length) {
       return res.sendStatus(400)
     }
 
@@ -796,8 +803,6 @@ class LibraryItemController {
     if (!libraryItems?.length) {
       return res.sendStatus(400)
     }
-
-    res.sendStatus(200)
 
     const reqBodyOptions = req.body.options || {}
     const options = {}
@@ -811,6 +816,23 @@ class LibraryItemController {
       options.overrideDetails = !!reqBodyOptions.overrideDetails
     }
 
+    if (options.provider === 'audiobookdb') {
+      if (libraryItems.some((item) => !item.isBook)) return res.status(400).send('AudiobookDB batch matching requires books.')
+      if (libraryItems.some((item) => !req.user.checkCanAccessLibraryItem(item))) return res.sendStatus(403)
+      const overwrite = options.overrideCover === undefined && options.overrideDetails === undefined && !!Database.serverSettings.scannerPreferMatchedMetadata
+      const job = await AudiobookDBMatchManager.enqueue({
+        userId: req.user.id,
+        libraryIds: [...new Set(libraryItems.map((item) => item.libraryId))],
+        itemIds: libraryItems.map((item) => item.id),
+        options: { ...options, overrideCover: options.overrideCover ?? overwrite, overrideDetails: options.overrideDetails ?? overwrite },
+        title: 'Matching selected books with AudiobookDB',
+        kind: 'selection'
+      })
+      if (!job) return res.status(409).send('A match or scan is already in progress for one of these libraries.')
+      return res.sendStatus(200)
+    }
+
+    res.sendStatus(200)
     for (const libraryItem of libraryItems) {
       const matchResult = await Scanner.quickMatchLibraryItem(this, libraryItem, options)
       if (matchResult.updated) {

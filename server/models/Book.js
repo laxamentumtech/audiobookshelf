@@ -495,9 +495,10 @@ class Book extends Model {
 
   /**
    * Creates or removes series from the book using the series names from the request.
-   * Updates series sequence if it has changed.
+   * Updates series sequence if it has changed and fills an empty AudiobookDB
+   * series description from the selected upstream identity.
    *
-   * @param {{ name: string, sequence: string }[]} seriesObjects
+   * @param {{ name: string, sequence?: string, audiobookDBSeriesId?: string, description?: string }[]} seriesObjects
    * @param {string} libraryId
    * @returns {Promise<{seriesRemoved: import('./Series')[], seriesAdded: import('./Series')[], hasUpdates: boolean}>}
    */
@@ -529,6 +530,11 @@ class Book extends Model {
           hasUpdates = true
           Logger.debug(`[Book] "${this.title}" Updated series "${existingSeries.name}" sequence ${seriesObjSequence}`)
         }
+        if (await seriesModel.applyAudiobookDBMetadata(existingSeries, seriesObj)) {
+          hasUpdates = true
+          SocketAuthority.emitter('series_updated', existingSeries.toOldJSON())
+          Logger.debug(`[Book] "${this.title}" Filled series "${existingSeries.name}" description from AudiobookDB`)
+        }
       } else {
         const series = await seriesModel.findOrCreateByNameAndLibrary(seriesObj.name, libraryId)
         try {
@@ -546,6 +552,11 @@ class Book extends Model {
             hasUpdates = true
             Logger.debug(`[Book] "${this.title}" Updated series "${series.name}" sequence ${seriesObjSequence}`)
           }
+        }
+        if (await seriesModel.applyAudiobookDBMetadata(series, seriesObj)) {
+          hasUpdates = true
+          SocketAuthority.emitter('series_updated', series.toOldJSON())
+          Logger.debug(`[Book] "${this.title}" Filled series "${series.name}" description from AudiobookDB`)
         }
         this.series.push(series)
       }

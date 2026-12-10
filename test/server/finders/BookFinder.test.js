@@ -683,6 +683,63 @@ describe('search', () => {
       { title: 'The Martian: A Novel', cover }
     ]
 
+    for (const candidate of [
+      { id: 'ANDID1', title: 'Andorra', subtitle: 'The Leah Chronicles' },
+      { id: 'ANDID1', title: 'Andorra: The Leah Chronicles' }
+    ]) {
+      it(`accepts the full-title identity representation ${JSON.stringify(candidate)}`, async () => {
+        runSearchStub.resolves([candidate])
+        const results = await bookFinder.search(null, provider, 'Andorra: The Leah Chronicles', '', null, null, { quickMatch: true, maxFuzzySearches: 0 })
+        expect(results).to.deep.equal([candidate])
+      })
+
+      it(`rejects that subtitle work for a bare main-title query ${JSON.stringify(candidate)}`, async () => {
+        runSearchStub.resolves([candidate])
+        const results = await bookFinder.search(null, provider, 'Andorra', '', null, null, { quickMatch: true, maxFuzzySearches: 0 })
+        expect(results).to.deep.equal([])
+      })
+    }
+
+    it('abstains without retrying away an unresolved returned work', async () => {
+      const candidates = [
+        { id: 'A', title: 'Andorra' },
+        { id: 'B', title: 'Andorra', unexamined: true }
+      ]
+      runSearchStub.onFirstCall().resolves(candidates)
+      runSearchStub.resolves(andorra)
+      const results = await bookFinder.search(null, provider, 'Andorra', 'Kate Reading-Smith', null, null, { quickMatch: true, maxFuzzySearches: 2 })
+      expect(results).to.deep.equal([])
+      sinon.assert.calledOnce(runSearchStub)
+    })
+
+    it('retains unresolved returned candidates for deliberate manual selection', async () => {
+      const candidates = [
+        { id: 'A', title: 'Andorra' },
+        { id: 'B', title: 'Andorra', unexamined: true }
+      ]
+      runSearchStub.resolves(candidates)
+      const results = await bookFinder.search(null, provider, 'Andorra', '', null, null, { maxFuzzySearches: 0 })
+      expect(results).to.deep.equal(candidates)
+    })
+
+    it('recovers through the bounded main-title attempt after nonempty ineligible results', async () => {
+      runSearchStub.resolves(martianDecoys)
+      runSearchStub.withArgs('the martian', '').resolves(martian)
+      const results = await bookFinder.search(null, provider, 'The Martian - Unabridged', 'Wrong Imported Author', null, null, { quickMatch: true, maxFuzzySearches: 2 })
+      expect(results).to.deep.equal(martian)
+    })
+
+    it('does not retry away genuine examined work ambiguity', async () => {
+      runSearchStub.onFirstCall().resolves([
+        { id: 'A', title: 'Andorra' },
+        { id: 'B', title: 'Andorra' }
+      ])
+      runSearchStub.resolves(andorra)
+      const results = await bookFinder.search(null, provider, 'Andorra', 'Kate Reading-Smith', null, null, { quickMatch: true, maxFuzzySearches: 2 })
+      expect(results).to.deep.equal([])
+      sinon.assert.calledOnce(runSearchStub)
+    })
+
     it('keeps an exact-ASIN result when the local title is stale', async () => {
       runSearchStub.resolves(martian)
 
@@ -728,8 +785,55 @@ describe('search', () => {
       expect(results).to.deep.equal(martian)
       expect(bookFinder.runSearch.getCalls().map((call) => call.args.slice(0, 2))).to.deep.equal([
         ['The Martian - Unabridged', 'Wrong Imported Author'],
-        ['the martian', 'wrong imported author'],
+        ['the martian - unabridged', ''],
         ['the martian', '']
+      ])
+    })
+
+    it('recovers an embedded-subtitle candidate through the no-author identity-title fallback', async () => {
+      // The catalog puts the series label in a separate subtitle field.
+      const andorraWork = {
+        id: 'rYHaFMg86Yen',
+        releaseId: 'wLfkpFLWFidp',
+        title: 'Andorra: the Leah Chronicles',
+        subtitle: 'After It Happened, Book 7',
+        cover
+      }
+      const decoy = { id: 'DECOY1', title: 'Andorra Sector', cover }
+      runSearchStub.resolves([])
+      runSearchStub.withArgs('andorra: the leah chronicles', '').resolves([decoy, andorraWork])
+
+      const results = await bookFinder.search(null, provider, 'Andorra: The Leah Chronicles', 'Kate Reading', null, null, {
+        quickMatch: true,
+        maxFuzzySearches: 2
+      })
+      expect(results).to.deep.equal([andorraWork])
+      expect(bookFinder.runSearch.getCalls().map((c) => c.args.slice(0, 2))).to.deep.equal([
+        ['Andorra: The Leah Chronicles', 'Kate Reading'],
+        ['andorra: the leah chronicles', '']
+      ])
+      sinon.assert.notCalled(audnexusStub)
+    })
+
+    it('abstains when the no-author identity-title fallback returns conflicting exact works', async () => {
+      // The identity-title fallback is the first quick-match attempt, but its
+      // ambiguity gate is retained: two distinct works carrying the exact
+      // identity title still force a manual selection.
+      const conflictingWorks = [
+        { id: 'WORKA', title: 'Andorra: the Leah Chronicles', cover },
+        { id: 'WORKB', title: 'Andorra: the Leah Chronicles', cover }
+      ]
+      runSearchStub.resolves([])
+      runSearchStub.withArgs('andorra: the leah chronicles', '').resolves(conflictingWorks)
+
+      const results = await bookFinder.search(null, provider, 'Andorra: The Leah Chronicles', 'Kate Reading', null, null, {
+        quickMatch: true,
+        maxFuzzySearches: 2
+      })
+      expect(results).to.deep.equal([])
+      expect(bookFinder.runSearch.getCalls().map((c) => c.args.slice(0, 2))).to.deep.equal([
+        ['Andorra: The Leah Chronicles', 'Kate Reading'],
+        ['andorra: the leah chronicles', '']
       ])
     })
 
@@ -908,12 +1012,49 @@ describe('search', () => {
   })
 })
 
+describe('findCovers AudiobookDB failures', () => {
+  const AudiobookDBError = require('../../../server/providers/AudiobookDBError')
+  let searchStub
+
+  beforeEach(() => {
+    sinon.stub(bookFinder, 'providers').value(['google', 'audiobookdb', 'openlibrary'])
+    searchStub = sinon.stub(bookFinder, 'search').resolves([])
+    searchStub.withArgs(null, 'google').resolves([{ cover: 'https://example.org/google.jpg' }])
+    searchStub.withArgs(null, 'openlibrary').resolves([{ cover: 'https://example.org/openlibrary.jpg' }])
+  })
+
+  afterEach(() => sinon.restore())
+  ;['audiobookdb_key_required', 'audiobookdb_auth', 'audiobookdb_rate_limited', 'audiobookdb_unavailable'].forEach((code) => {
+    it(`keeps other providers' covers and continues after ${code}`, async () => {
+      searchStub.withArgs(null, 'audiobookdb').rejects(new AudiobookDBError(code))
+      const covers = await bookFinder.findCovers('all', 'The Martian', 'Andy Weir')
+      expect(covers).to.deep.equal(['https://example.org/google.jpg', 'https://example.org/openlibrary.jpg'])
+      expect(searchStub.getCalls().map((call) => call.args[1])).to.deep.equal(['google', 'audiobookdb', 'openlibrary'])
+    })
+
+    it(`preserves actionable ${code} for an explicit AudiobookDB request`, async () => {
+      const failure = new AudiobookDBError(code)
+      searchStub.withArgs(null, 'audiobookdb').rejects(failure)
+      let caught
+      try {
+        await bookFinder.findCovers('audiobookdb', 'The Martian', 'Andy Weir')
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).to.equal(failure)
+    })
+  })
+})
+
 describe('findCovers audiobookdb loopback', () => {
   let server
   let requests
+  let savedApiKey
   const savedBaseUrl = bookFinder.audiobookdb.baseUrl
 
   beforeEach(async () => {
+    savedApiKey = process.env.AUDIOBOOKDB_API_KEY
+    process.env.AUDIOBOOKDB_API_KEY = 'test-loopback-key'
     requests = []
     server = http.createServer((req, res) => {
       // Exercise the real transport: the provider must send its own
@@ -956,6 +1097,8 @@ describe('findCovers audiobookdb loopback', () => {
 
   afterEach(async () => {
     bookFinder.audiobookdb.baseUrl = savedBaseUrl
+    if (savedApiKey === undefined) delete process.env.AUDIOBOOKDB_API_KEY
+    else process.env.AUDIOBOOKDB_API_KEY = savedApiKey
     if (server) await new Promise((resolve) => server.close(resolve))
   })
 

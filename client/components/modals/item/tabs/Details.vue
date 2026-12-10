@@ -1,6 +1,7 @@
 <template>
   <div class="w-full h-full relative">
     <div id="formWrapper" class="w-full overflow-y-auto">
+      <widgets-audiobookdb-attribution v-if="mediaType === 'book' && libraryProvider === 'audiobookdb'" class="px-4 pt-4" />
       <widgets-book-details-edit v-if="mediaType == 'book'" ref="itemDetailsEdit" :library-item="libraryItem" @submit="saveAndClose" />
       <widgets-podcast-details-edit v-else ref="itemDetailsEdit" :library-item="libraryItem" @submit="saveAndClose" />
     </div>
@@ -112,9 +113,9 @@ export default {
           }
         })
         .catch((error) => {
-          var errMsg = error.response ? error.response.data || '' : ''
-          console.error('Failed to match', error)
-          this.$toast.error(errMsg || 'Failed to match')
+          const data = error.response?.data
+          const errMsg = typeof data?.error === 'string' ? data.error : typeof data === 'string' ? data : this.$strings.ToastUnknownError
+          this.$toast.error(errMsg)
           this.quickMatching = false
         })
     },

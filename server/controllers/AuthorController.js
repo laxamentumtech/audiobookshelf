@@ -9,6 +9,8 @@ const Database = require('../Database')
 const CacheManager = require('../managers/CacheManager')
 const CoverManager = require('../managers/CoverManager')
 const AuthorFinder = require('../finders/AuthorFinder')
+const AudiobookDB = require('../providers/AudiobookDB')
+const AudiobookDBError = require('../providers/AudiobookDBError')
 
 const { reqSupportsWebp, isValidASIN, clampPositiveInt, isUUID } = require('../utils/index')
 const htmlSanitizer = require('../utils/htmlSanitizer')
@@ -54,6 +56,8 @@ class AuthorController {
     const include = (req.query.include || '').split(',')
 
     const authorJson = req.author.toOldJSON()
+    const identity = await Database.audiobookDBAuthorIdentityModel.findByPk(req.author.id)
+    if (identity) authorJson.audiobookDBPersonId = identity.personId
 
     // Used on author landing page to include library items and items grouped in series
     if (include.includes('items')) {
@@ -144,6 +148,11 @@ class AuthorController {
       })
     }
     if (existingAuthor) {
+      const identityModel = Database.audiobookDBAuthorIdentityModel
+      const [sourceIdentity, targetIdentity] = await Promise.all([identityModel.findByPk(req.author.id), identityModel.findByPk(existingAuthor.id)])
+      if (sourceIdentity && targetIdentity && sourceIdentity.personId !== targetIdentity.personId) {
+        return res.status(409).send('These authors are linked to different AudiobookDB people. Match them to the same person before merging.')
+      }
       Logger.info(`[AuthorController] Merging author "${req.author.name}" with "${existingAuthor.name}"`)
       const bookAuthorsToCreate = []
       const allItemsWithAuthor = await Database.authorModel.getAllLibraryItemsForAuthor(req.author.id)
@@ -175,17 +184,25 @@ class AuthorController {
 
       // Remove old author
       const oldAuthorJSON = req.author.toOldJSON()
-      await req.author.destroy()
+      const linkedPersonId = targetIdentity?.personId || sourceIdentity?.personId
+      await Database.sequelize.transaction(async (transaction) => {
+        if (sourceIdentity && !targetIdentity) {
+          await identityModel.create({ authorId: existingAuthor.id, personId: sourceIdentity.personId }, { transaction })
+        }
+        await req.author.destroy({ transaction })
+      })
       SocketAuthority.emitter('author_removed', oldAuthorJSON)
       // Update filter data
       Database.removeAuthorFromFilterData(oldAuthorJSON.libraryId, oldAuthorJSON.id)
 
       // Send updated num books for merged author
       const numBooks = await Database.bookAuthorModel.getCountForAuthor(existingAuthor.id)
-      SocketAuthority.emitter('author_updated', existingAuthor.toOldJSONExpanded(numBooks))
+      const authorJson = existingAuthor.toOldJSON()
+      if (linkedPersonId) authorJson.audiobookDBPersonId = linkedPersonId
+      SocketAuthority.emitter('author_updated', { ...authorJson, numBooks })
 
       res.json({
-        author: existingAuthor.toOldJSON(),
+        author: authorJson,
         merged: true
       })
       return
@@ -352,6 +369,11 @@ class AuthorController {
    * @param {Response} res
    */
   async match(req, res) {
+    if (req.body.provider === 'audiobookdb') return AuthorController.matchAudiobookDB(req, res)
+    if (req.body.provider !== undefined && req.body.provider !== 'audnexus') {
+      return res.status(400).json({ error: 'Unknown author metadata provider.' })
+    }
+
     let authorData = null
     const region = req.body.region || 'us'
     if (req.body.asin && isValidASIN(req.body.asin.toUpperCase?.())) {
@@ -400,6 +422,70 @@ class AuthorController {
       updated: hasUpdates,
       author: req.author.toOldJSON()
     })
+  }
+
+  /**
+   * @param {AuthorControllerRequest} req
+   * @param {Response} res
+   */
+  static async matchAudiobookDB(req, res) {
+    const { personId, q } = req.body
+    if (personId !== undefined && !AudiobookDB.isValidPersonId(personId)) {
+      return res.status(400).json({ error: 'Enter a valid AudiobookDB person ID.' })
+    }
+    if (q !== undefined && typeof q !== 'string') return res.status(400).json({ error: 'Enter an author name.' })
+
+    const identityModel = Database.audiobookDBAuthorIdentityModel
+    const author = req.author
+    const previous = await identityModel.findByPk(author.id)
+    const name = q?.trim()
+    const localName = author.name?.trim()
+    const exactId = personId || (!name || name === localName ? previous?.personId : undefined)
+    if (!exactId && !name && !localName) return res.status(400).json({ error: 'Enter an author name or an AudiobookDB person ID.' })
+
+    const missingAsin = !author.asin?.trim()
+    let match
+    try {
+      match = await AuthorFinder.findAudiobookDBAuthor(exactId, name || localName, missingAsin)
+    } catch (error) {
+      if (error instanceof AudiobookDBError) return error.sendResponse(res)
+      throw error
+    }
+    if (!match) return res.status(404).send('Author not found')
+    if (match.ambiguous) return res.status(409).json({ error: 'More than one author matched. Enter an AudiobookDB person ID.' })
+
+    if (match.description) author.description = match.description
+    if (match.image && !author.imagePath) {
+      const imageData = await AuthorFinder.saveAuthorImage(author.id, match.image)
+      if (imageData?.path) {
+        await CacheManager.purgeImageCache(author.id)
+        author.imagePath = imageData.path
+      }
+    }
+
+    const identityChanged = previous?.personId !== match.personId
+    const metadataChanged = !!author.changed()
+    const candidateAsin = missingAsin ? match.asin : undefined
+    let asinFilled = false
+    if (identityChanged || metadataChanged || candidateAsin) {
+      await Database.sequelize.transaction(async (transaction) => {
+        if (identityChanged) await identityModel.upsert({ authorId: author.id, personId: match.personId }, { transaction })
+        if (metadataChanged) await author.save({ transaction })
+        if (candidateAsin) {
+          // Do not overwrite an ASIN saved while the catalog request was in flight.
+          const [count] = await Database.authorModel.update({ asin: candidateAsin }, { where: { id: author.id, asin: author.asin ?? null }, transaction })
+          asinFilled = count > 0
+          await author.reload({ transaction })
+        }
+      })
+    }
+    const updated = identityChanged || metadataChanged || asinFilled
+    if (updated) {
+      const numBooks = await Database.bookAuthorModel.getCountForAuthor(author.id)
+      SocketAuthority.emitter('author_updated', { ...author.toOldJSONExpanded(numBooks), audiobookDBPersonId: match.personId })
+    }
+
+    res.json({ updated, author: { ...author.toOldJSON(), audiobookDBPersonId: match.personId } })
   }
 
   /**

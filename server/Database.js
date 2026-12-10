@@ -67,6 +67,16 @@ class Database {
     return this.models.author
   }
 
+  /** @type {typeof import('./models/AudiobookDBAuthorIdentity')} */
+  get audiobookDBAuthorIdentityModel() {
+    return this.models.audiobookDBAuthorIdentity
+  }
+
+  /** @type {typeof import('./models/AudiobookDBSeriesIdentity')} */
+  get audiobookDBSeriesIdentityModel() {
+    return this.models.audiobookDBSeriesIdentity
+  }
+
   /** @type {typeof import('./models/ProviderLibraryItemIdentity')} */
   get providerLibraryItemIdentityModel() {
     return this.models.providerLibraryItemIdentity
@@ -160,6 +170,16 @@ class Database {
   /** @type {typeof import('./models/Device')} */
   get deviceModel() {
     return this.models.device
+  }
+
+  /** @type {typeof import('./models/AudiobookDBMatchJob').AudiobookDBMatchJob} */
+  get audiobookDBMatchJobModel() {
+    return this.models.audiobookDBMatchJob
+  }
+
+  /** @type {typeof import('./models/AudiobookDBMatchJob').AudiobookDBMatchCheckpoint} */
+  get audiobookDBMatchCheckpointModel() {
+    return this.models.audiobookDBMatchCheckpoint
   }
 
   /**
@@ -333,6 +353,8 @@ class Database {
     require('./models/Series').init(this.sequelize)
     require('./models/BookSeries').init(this.sequelize)
     require('./models/Author').init(this.sequelize)
+    require('./models/AudiobookDBAuthorIdentity').init(this.sequelize)
+    require('./models/AudiobookDBSeriesIdentity').init(this.sequelize)
     require('./models/ProviderLibraryItemIdentity').init(this.sequelize)
     require('./models/BookAuthor').init(this.sequelize)
     require('./models/Collection').init(this.sequelize)
@@ -346,6 +368,7 @@ class Database {
     require('./models/Setting').init(this.sequelize)
     require('./models/CustomMetadataProvider').init(this.sequelize)
     require('./models/MediaItemShare').init(this.sequelize)
+    require('./models/AudiobookDBMatchJob').init(this.sequelize)
 
     return this.sequelize.sync({ force, alter: false })
   }

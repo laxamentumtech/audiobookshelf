@@ -4,6 +4,7 @@ const Audible = require('../providers/Audible')
 const iTunes = require('../providers/iTunes')
 const Audnexus = require('../providers/Audnexus')
 const AudiobookDB = require('../providers/AudiobookDB')
+const AudiobookDBError = require('../providers/AudiobookDBError')
 const FantLab = require('../providers/FantLab')
 const AudiobookCovers = require('../providers/AudiobookCovers')
 const CustomProviderAdapter = require('../providers/CustomProviderAdapter')
@@ -178,13 +179,14 @@ class BookFinder {
    * @param {string} asin
    * @param {boolean} coversOnly
    * @param {number|null} deadline
+   * @param {Map<string, Promise<*>>} [requestCache] - Shared by attempts in this match
    * @returns {Promise<Object[]>}
    */
-  async getAudiobookDBResults(title, author, asin, coversOnly = false, deadline = null) {
+  async getAudiobookDBResults(title, author, asin, coversOnly = false, deadline = null, requestCache) {
     // Share the caller's operation-wide deadline: only the remaining time
     // is left for this call.
     const timeout = deadline ? Math.max(0, deadline - Date.now()) : this.#providerResponseTimeout
-    const books = await this.audiobookdb.search(title, author, asin, timeout, { coversOnly })
+    const books = await this.audiobookdb.search(title, author, asin, timeout, { coversOnly, requestCache })
     if (this.verbose) Logger.debug(`AudiobookDB Search Results: ${books.length || 0}`)
     return books || []
   }
@@ -401,7 +403,7 @@ class BookFinder {
     // Cover lookups need only the cover image: AudiobookDB serves them
     // straight from /search hits without any detail fanout.
     const coversOnly = provider === 'audiobookdb' && !!options.coversOnly
-    // One deadline for the whole AudiobookDB operation (throttle waits and
+    // One deadline for the whole AudiobookDB operation (limiter waits and
     // fallback attempts share it).
     const audiobookdbDeadline = provider === 'audiobookdb' ? Date.now() + this.#providerResponseTimeout : null
     // The library item's runtime, used to rank multi-recording results by
@@ -417,6 +419,7 @@ class BookFinder {
     // providers; an ASIN-shaped title alone is not an identifier signal.
     const explicitAsin = typeof asin === 'string' ? asin.trim() : ''
     const canResolveWithoutTitle = !!(explicitAsin && (provider.startsWith('audible') || provider === 'audiobookdb'))
+    const audiobookdbRequests = provider === 'audiobookdb' && !coversOnly && !canResolveWithoutTitle ? new Map() : undefined
     if (!title && !canResolveWithoutTitle) return books
 
     // Truncate excessively long inputs to prevent ReDoS attacks
@@ -425,14 +428,40 @@ class BookFinder {
     author = author?.substring(0, MAX_INPUT_LENGTH) || author
 
     const isTitleAsin = isValidASIN(title.toUpperCase())
+    // An ASIN-shaped title that the provider resolves exactly proves the
+    // identity, so the title gate (and the fallback usability test) must
+    // accept it instead of comparing titles.
+    const titleAsin = isTitleAsin ? title.toUpperCase() : ''
 
     let actualTitleQuery = title
     let actualAuthorQuery = author
-    books = await this.runSearch(actualTitleQuery, actualAuthorQuery, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly, audiobookdbDeadline)
+    // Only the initial stored-title intent includes the item's separate
+    // subtitle, unless the title already embeds one. Provider requests and
+    // relaxed fallback identities stay bare.
+    const storedSubtitle = provider === 'audiobookdb' && options.quickMatch && title === libraryItem?.media?.title ? libraryItem.media.subtitle : ''
+    const initialIdentityQuery = !hasSubtitle(title) && typeof storedSubtitle === 'string' && storedSubtitle.trim() ? canonicalTitleRepresentation(`${title} - ${storedSubtitle}`) : title
+    const identityQuery = () => (numFuzzySearches === 0 ? initialIdentityQuery : actualTitleQuery)
+    books = await this.runSearch(actualTitleQuery, actualAuthorQuery, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly, audiobookdbDeadline, audiobookdbRequests)
+
+    // The audiobookdb fallback loop relaxes the query until the results are
+    // usable for automatic selection: a nonempty response whose candidates
+    // are all identity-inconsistent with the effective query must keep
+    // consuming bounded attempts instead of suppressing the main-title
+    // recovery. Once some candidate is eligible, further relaxation is
+    // pointless: remaining work-id ambiguity (several distinct work ids,
+    // including a plausible competitor the provider preserved because the
+    // hydration cap or the shared deadline could not examine it) is genuine,
+    // not a query problem — the identity gate abstains and the fallback must
+    // never retry it away. Non-audiobookdb providers keep the historical
+    // provider-zero condition, and manual matching is never blocked: the user
+    // selects from whatever is returned, partial hit set included.
+    const audiobookdbRelaxedQueriesAllowed = !coversOnly && !canResolveWithoutTitle
+    const audiobookdbResultsUsable = (list) => list.length > 0 && (!options.quickMatch || list.some((book) => audiobookdbIdentityEligible(book, identityQuery(), titleAsin)))
+    const needsFallback = (list) => (provider !== 'audiobookdb' ? !list.length : !list.length || (audiobookdbRelaxedQueriesAllowed && !audiobookdbResultsUsable(list)))
 
     // Audnexus fuzzy-author re-searches are only useful for providers whose
     // backend search does not handle matching; AudiobookDB search already does.
-    if (!books.length && maxFuzzySearches > 0 && provider !== 'audiobookdb') {
+    if (maxFuzzySearches > 0 && needsFallback(books) && provider !== 'audiobookdb') {
       // Normalize title and author
       title = title.trim().toLowerCase()
       author = author?.trim().toLowerCase() || ''
@@ -458,21 +487,13 @@ class BookFinder {
           if (++numFuzzySearches > maxFuzzySearches) break loop_author
           actualTitleQuery = titleCandidate
           actualAuthorQuery = authorCandidate
-          books = await this.runSearch(actualTitleQuery, actualAuthorQuery, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly, audiobookdbDeadline)
+          books = await this.runSearch(actualTitleQuery, actualAuthorQuery, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly, audiobookdbDeadline, audiobookdbRequests)
           if (books.length) break loop_author
         }
       }
-    } else if (!books.length && maxFuzzySearches > 0 && provider === 'audiobookdb') {
-      // Bounded local fallback for AudiobookDB: the backend matching is
-      // lenient, so the fallback only relaxes the query — never substituting
-      // a different author for the one the item carries. Order: the main
-      // title with the item's cleaned author, immediately followed by the
-      // main title with no author; only then does the remaining budget
-      // spend on title variants and the aggressively cleaned author level —
-      // so a two-search quick-match budget reaches the no-author main-title
-      // recovery even for multi-part/annotated titles, while the manual
-      // default budget keeps the author-relaxed attempts first. All
-      // attempts share the maxFuzzySearches budget and deadline.
+    } else if (maxFuzzySearches > 0 && needsFallback(books) && provider === 'audiobookdb') {
+      // Relax the query within the same deadline and attempt budget. Do not
+      // substitute a different author or retry an explicit ID or cover lookup.
       if (!coversOnly && !canResolveWithoutTitle) {
         title = title.trim().toLowerCase()
         author = author?.trim().toLowerCase() || ''
@@ -498,20 +519,18 @@ class BookFinder {
         for (const titlePart of titleParts) titleCandidates.add(titlePart)
         const titleVariants = titleCandidates.getCandidates()
 
-        // Title variants exclude the main title, which always leads.
+        // The main title already has explicit fallback slots.
         const variantTail = titleVariants.filter((v) => v !== mainTitle)
 
-        // Query order: the main title with the item's cleaned author is
-        // immediately followed by the main title with no author, so the
-        // two-search quick-match budget reaches the no-author recovery
-        // before any title variant can spend it. The remaining budget then
-        // spends on title variants and the aggressively cleaned author
-        // level, with each variant leading its author level.
+        // For a subtitled quick match, drop the author before changing the
+        // title identity. Keep the authorless main title within two attempts.
+        const fullTitle = options.quickMatch && hasSubtitle(initialIdentityQuery) ? initialIdentityQuery.trim().toLowerCase() : ''
         const tried = new Set([`${actualTitleQuery.toLowerCase()}|${(actualAuthorQuery || '').toLowerCase()}`])
         const fallbackQueries = []
         for (const [titleQuery, authorQuery] of [
-          [mainTitle, cleanAuthor],
-          [mainTitle, ''],
+          [fullTitle, ''],
+          [mainTitle, fullTitle ? '' : cleanAuthor],
+          [mainTitle, fullTitle ? cleanAuthor : ''],
           ...variantTail.flatMap((titleQuery) => authorCandidates.map((authorQuery) => [titleQuery, authorQuery]))
         ]) {
           if (!titleQuery) continue
@@ -526,8 +545,11 @@ class BookFinder {
           if (++numFuzzySearches > maxFuzzySearches) break loop_fallback
           actualTitleQuery = titleCandidate
           actualAuthorQuery = authorCandidate
-          books = await this.runSearch(actualTitleQuery, actualAuthorQuery, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly, audiobookdbDeadline)
-          if (books.length) break loop_fallback
+          books = await this.runSearch(actualTitleQuery, actualAuthorQuery, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly, audiobookdbDeadline, audiobookdbRequests)
+          // Stop on a result quick-match could actually select, not on any
+          // nonempty one: an ineligible same-prefix hit set must not end the
+          // bounded recovery.
+          if (audiobookdbResultsUsable(books)) break loop_fallback
         }
       }
     }
@@ -542,13 +564,7 @@ class BookFinder {
     // identifier exactly, and the resolved candidate's ASIN proves the
     // identity a stale local title cannot.
     if (provider === 'audiobookdb' && options.quickMatch && !explicitAsin && books.length) {
-      const titleAsin = isTitleAsin ? title.toUpperCase() : ''
-      const normMainTitle = cleanTitleForCompares(actualTitleQuery, true)
-      books = books.filter(
-        (book) =>
-          cleanTitleForCompares(book.title, true) === normMainTitle ||
-          (titleAsin && (book.asin || '').toUpperCase() === titleAsin)
-      )
+      books = books.filter((book) => audiobookdbIdentityEligible(book, identityQuery(), titleAsin))
       if (!books.length) {
         Logger.debug(`[BookFinder] quickMatch title identity gate rejected all AudiobookDB results for "${title}"`)
         return []
@@ -557,8 +573,17 @@ class BookFinder {
       // unrelated "Andorra" audiobooks): multiple release candidates of one
       // work share its book id, so more than one distinct id — or any
       // candidate without one — is ambiguous and must abstain rather than
-      // fall back to runtime ranking to break the tie.
+      // fall back to runtime ranking to break the tie. A candidate the
+      // provider preserved but never examined (beyond the hydration cap or
+      // after the shared deadline) is unresolved in the same way: its
+      // competing work identity was returned by the search and cannot be
+      // silently discarded or treated as certainty.
+      const unexamined = books.some((book) => book.unexamined)
       const workIds = [...new Set(books.map((book) => book.id))]
+      if (unexamined) {
+        Logger.debug(`[BookFinder] quickMatch work identity gate abstained: unexamined returned competitor kept for exact title "${title}"`)
+        return []
+      }
       if (workIds.length !== 1 || !workIds[0]) {
         Logger.debug(`[BookFinder] quickMatch work identity gate abstained: ${workIds.length} distinct work id(s) for exact title "${title}"`)
         return []
@@ -714,9 +739,10 @@ class BookFinder {
    * @param {number} maxAuthorDistance only used for openlibrary provider
    * @param {boolean} coversOnly only used for the audiobookdb provider
    * @param {number|null} deadline operation-wide deadline for the audiobookdb provider
+   * @param {Map<string, Promise<*>>} [requestCache] - AudiobookDB request reuse for this match
    * @returns {Promise<Object[]>}
    */
-  async runSearch(title, author, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly = false, deadline = null) {
+  async runSearch(title, author, provider, asin, maxTitleDistance, maxAuthorDistance, coversOnly = false, deadline = null, requestCache) {
     Logger.debug(`Book Search: title: "${title}", author: "${author || ''}", provider: ${provider}`)
 
     let books = []
@@ -734,7 +760,7 @@ class BookFinder {
     } else if (provider === 'audiobookcovers') {
       books = await this.getAudiobookCoversResults(title)
     } else if (provider === 'audiobookdb') {
-      books = await this.getAudiobookDBResults(title, author, asin, coversOnly, deadline)
+      books = await this.getAudiobookDBResults(title, author, asin, coversOnly, deadline, requestCache)
     } else {
       books = await this.getGoogleBooksResults(title, author)
     }
@@ -755,7 +781,14 @@ class BookFinder {
 
     if (provider === 'all') {
       for (const providerString of this.providers) {
-        const providerResults = await this.search(null, providerString, title, author, undefined, undefined, searchOptions)
+        let providerResults
+        try {
+          providerResults = await this.search(null, providerString, title, author, undefined, undefined, searchOptions)
+        } catch (error) {
+          if (providerString !== 'audiobookdb' || !(error instanceof AudiobookDBError)) throw error
+          Logger.warn(`[BookFinder] AudiobookDB cover search failed: ${error.code}`)
+          continue
+        }
         Logger.debug(`[BookFinder] Found ${providerResults.length} covers from ${providerString}`)
         searchResults.push(...providerResults)
       }
@@ -800,15 +833,71 @@ class BookFinder {
 module.exports = new BookFinder()
 
 function hasSubtitle(title) {
-  return title.includes(': ') || title.includes(' - ')
+  return typeof title === 'string' && (title.includes(': ') || title.includes(' - '))
 }
 function stripSubtitle(title) {
+  if (!title) return title
   if (title.includes(': ')) {
     return title.split(': ')[0].trim()
   } else if (title.includes(' - ')) {
     return title.split(' - ')[0].trim()
   }
   return title
+}
+
+/**
+ * Canonical combined form of a title that may carry a subtitle with either
+ * `: ` or ` - `: `main - subtitle`, so the combined and separately stored
+ * representations of one work compare through the same shape.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+function canonicalTitleRepresentation(value) {
+  if (!value) return ''
+  const main = stripSubtitle(value)
+  const rest = value
+    .slice(main.length)
+    .replace(/^[\s:|-]+/, '')
+    .trim()
+  return rest ? `${main} - ${rest}` : main
+}
+
+/**
+ * Title-identity eligibility for the AudiobookDB quick-match gate.
+ *
+ * A candidate is eligible when it is consistent, in representation, with the
+ * effective query, AND it agrees with the query's subtitle status:
+ * - query has a subtitle: match the candidate's joined title and subtitle,
+ *   or its title if the title already includes the exact subtitle. The
+ *   catalog can supply extra series text in a separate subtitle field.
+ * - query has no subtitle: the candidate must carry no subtitle either (an
+ *   embedded `: `/` - ` in the title, or a separate `subtitle` field —
+ *   both representations of a subtitled work are rejected equally, which is
+ *   the intended conservative identity policy), and its main title must
+ *   equal the query, preserving the main-title fallback.
+ *
+ * An explicit-ASIN match on the candidate short-circuits everything: the
+ * identifier already proved the identity.
+ *
+ * @param {Object} book - candidate from the provider
+ * @param {string} actualTitleQuery - effective (possibly fallback-corrected) query
+ * @param {string} titleAsin - original item title's ASIN probe value (or '')
+ * @returns {boolean}
+ */
+function audiobookdbIdentityEligible(book, actualTitleQuery, titleAsin) {
+  if (typeof book !== 'object' || book === null) return false
+  if (titleAsin && (book.asin || '').toUpperCase() === titleAsin) return true
+  const joined = [book.title, book.subtitle].filter((part) => typeof part === 'string' && part.trim()).join(' - ')
+  if (hasSubtitle(actualTitleQuery)) {
+    const expected = cleanTitleForCompares(canonicalTitleRepresentation(actualTitleQuery), true)
+    return (
+      cleanTitleForCompares(canonicalTitleRepresentation(joined), true) === expected ||
+      (hasSubtitle(book.title) && cleanTitleForCompares(canonicalTitleRepresentation(book.title), true) === expected)
+    )
+  }
+  const subtitleOnBook = hasSubtitle(book.title) || (typeof book.subtitle === 'string' && book.subtitle.trim() !== '')
+  return !subtitleOnBook && cleanTitleForCompares(joined, false) === cleanTitleForCompares(actualTitleQuery, false)
 }
 
 function replaceAccentedChars(str) {
