@@ -76,7 +76,7 @@ Refresh is off by default. The server environment variable `AUDIOBOOKDB_REFRESH_
 
 For transient, read-only preview results, set `AUDIOBOOKDB_REFRESH_MODE=preview` and `AUDIOBOOKDB_REFRESH_PREVIEW_ALLOWED=true`. Refresh responses use `no-store`.
 
-Durable mode adds persistent review and apply controls. Before enabling it, obtain approval for your storage, retention and backup policies under AudiobookDB's [storage and rights terms](https://audiobookdb.org/docs#storage-and-rights). Set `AUDIOBOOKDB_REFRESH_MODE=durable`, `AUDIOBOOKDB_REFRESH_STORAGE_APPROVED=true` and `AUDIOBOOKDB_REFRESH_BACKUP_APPROVED=true`. Set `AUDIOBOOKDB_REFRESH_RETENTION_DAYS` to a positive number of days and `AUDIOBOOKDB_REFRESH_MAX_REQUEST_COST` to the provider's advertised maximum cost for an exact-read request. Both modes also require an account API key.
+Durable mode adds persistent review and apply controls. Set `AUDIOBOOKDB_REFRESH_MODE=durable`, `AUDIOBOOKDB_REFRESH_RETENTION_DAYS` to a positive number of days and `AUDIOBOOKDB_REFRESH_MAX_REQUEST_COST` to the provider's advertised maximum cost for an exact-read request. Both modes also require an account API key.
 
 The React client includes experimental refresh controls for administrators. They require server support and appear when the server enables AudiobookDB refresh. To check a linked book, open its editor and save any pending changes. Select **Check for AudiobookDB updates** beside the AudiobookDB attribution. The same action is available in the selected-books menu and in a library's settings menu.
 
