@@ -369,6 +369,7 @@ class Database {
     require('./models/CustomMetadataProvider').init(this.sequelize)
     require('./models/MediaItemShare').init(this.sequelize)
     require('./models/AudiobookDBMatchJob').init(this.sequelize)
+    require('./models/AudiobookDBRefresh').init(this.sequelize)
 
     return this.sequelize.sync({ force, alter: false })
   }

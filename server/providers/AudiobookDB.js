@@ -120,10 +120,30 @@ class AudiobookDB {
     // Keep requests sequential and conservatively spaced (one request at a
     // time, 300ms between request starts).
     this.limiter = createSpacedQueue(300)
+    this.cooldownUntil = 0
+    this.quotaObservation = null
   }
 
   get userAgentString() {
     return `audiobookshelf/${packageJson.version} (https://audiobookshelf.org)`
+  }
+
+  _recordQuotaHeaders(headers) {
+    if (!headers || typeof headers !== 'object') return
+    const remaining = Number(headers['x-ratelimit-remaining'] ?? headers['ratelimit-remaining'])
+    const budget = Number(headers['x-ratelimit-budget'])
+    const rawReset = headers['ratelimit-reset'] ?? headers['x-ratelimit-reset']
+    let resetAt = Number(rawReset)
+    if (Number.isFinite(resetAt) && resetAt > 0 && resetAt < 1000000000000) resetAt *= 1000
+    if (!Number.isFinite(resetAt) || resetAt <= 0) resetAt = null
+    if (!Number.isFinite(remaining) && !Number.isFinite(budget) && resetAt === null) return
+    this.quotaObservation = {
+      ...(Number.isFinite(remaining) ? { remaining } : {}),
+      ...(Number.isFinite(budget) ? { budget } : {}),
+      ...(typeof headers['x-ratelimit-period'] === 'string' ? { period: headers['x-ratelimit-period'] } : {}),
+      resetAt,
+      observedAt: Date.now()
+    }
   }
 
   get apiKey() {
@@ -177,13 +197,21 @@ class AudiobookDB {
     const controller = new AbortController()
     let deadlineFired = false
     const request = this.limiter(() => {
+      const cooldownRemaining = this.cooldownUntil - Date.now()
+      if (cooldownRemaining > 0) {
+        throw new AudiobookDBError('audiobookdb_rate_limited', Math.ceil(cooldownRemaining / 1000), this.cooldownUntil)
+      }
       // Slot acquisition re-checks the deadline: an expired call must
       // never issue a request.
       const remaining = deadline - Date.now()
       if (remaining <= 0) return Promise.resolve(null)
       return axios({ ...config, timeout: remaining, signal: controller.signal })
-        .then((res) => res.data)
+        .then((res) => {
+          this._recordQuotaHeaders(res.headers)
+          return res.data
+        })
         .catch((error) => {
+          if (error?.response?.headers) this._recordQuotaHeaders(error.response.headers)
           if (deadlineFired) return null
           // A missing exact identifier or a book removed after search is
           // a normal candidate miss, not a provider outage.
@@ -192,6 +220,9 @@ class AudiobookDB {
             return null
           }
           const providerError = AudiobookDBError.fromResponse(error.response)
+          if (providerError.code === 'audiobookdb_rate_limited') {
+            this.cooldownUntil = Math.max(this.cooldownUntil, providerError.resumeAt || Date.now() + 60000)
+          }
           Logger.error(`[AudiobookDB] request failed: ${providerError.code}`)
           throw providerError
         })
@@ -215,6 +246,30 @@ class AudiobookDB {
       clearTimeout(timer)
       if (!deadlineFired) controller.abort('request-settled')
     }
+  }
+
+  async getRefreshReleaseById(releaseId, deadline = Date.now() + this.#responseTimeout) {
+    if (!AudiobookDB.isValidReleaseId(releaseId)) return null
+    return this._request(`/releases/${encodeURIComponent(releaseId)}`, 'GET', null, deadline, true)
+  }
+
+  async getRefreshBookById(bookId, deadline = Date.now() + this.#responseTimeout) {
+    if (!AudiobookDB.isValidReleaseId(bookId)) return null
+    return this._request(`/books/${encodeURIComponent(bookId)}?include=${this.#hydrationInclude}`, 'GET', null, deadline, true)
+  }
+
+  async getRefreshReleaseAndParentBookById(releaseId, deadline = Date.now() + this.#responseTimeout) {
+    if (!AudiobookDB.isValidReleaseId(releaseId)) return null
+    const release = await this.getRefreshReleaseById(releaseId, deadline)
+    if (!release || release.id !== releaseId) return { release, book: null }
+    const parentBookId = release?.book?.id || release?.bookId || release?.parentBook?.id
+    if (!AudiobookDB.isValidReleaseId(parentBookId)) return { release, book: null }
+    const book = await this.getRefreshBookById(parentBookId, deadline)
+    return { release, book }
+  }
+
+  async getRefreshQuota(deadline = Date.now() + this.#responseTimeout) {
+    return this._request('/auth/quota', 'GET', null, deadline, false)
   }
 
   static isValidPersonId(id) {
@@ -454,6 +509,74 @@ class AudiobookDB {
       }
       return candidate
     })
+  }
+
+  buildRefreshSnapshot(book, release) {
+    const releaseId = release?.id
+    const parentBookId = release?.book?.id || release?.bookId || release?.parentBook?.id
+    if (!AudiobookDB.isValidReleaseId(releaseId) || !AudiobookDB.isValidReleaseId(parentBookId)) return null
+    if (book?.id !== parentBookId || release.isHidden || book.isHidden || typeof book.title !== 'string') return null
+
+    const candidate = this.#mapRelease(this.#bookBase(book), release)
+    const people = Array.isArray(book.people) ? book.people : []
+    const releasePeople = Array.isArray(release.people) ? release.people : []
+    const metadata = {
+      title: candidate.title,
+      subtitle: candidate.subtitle,
+      description: candidate.description,
+      authorNames: people.filter((credit) => credit?.role?.name === 'Author' && typeof credit?.person?.name === 'string').map((credit) => credit.person.name),
+      narratorNames: releasePeople.filter((credit) => credit?.role?.name === 'Narrator' && typeof credit?.person?.name === 'string').map((credit) => credit.person.name),
+      publisher: candidate.publisher,
+      publishedDate: candidate.publishedDate,
+      publishedYear: candidate.publishedYear,
+      language: candidate.language,
+      asin: candidate.asin,
+      isbn: candidate.isbn,
+      explicit: candidate.explicit,
+      genres: candidate.genres,
+      tags: candidate.tags,
+      series: candidate.series
+    }
+    for (const [key, value] of Object.entries(metadata)) {
+      if (value === undefined || value === null || (typeof value === 'string' && !value.trim()) || (Array.isArray(value) && !value.length)) {
+        delete metadata[key]
+      }
+    }
+
+    const chapterDetail = release.chapterDetail
+    let chapters
+    let chaptersAvailability = 'unknown'
+    if (chapterDetail && Object.prototype.hasOwnProperty.call(chapterDetail, 'chapters') && Array.isArray(chapterDetail.chapters)) {
+      const entries = chapterDetail.chapters
+      const valid = entries.every((chapter) =>
+        typeof chapter?.title === 'string' &&
+        Number.isFinite(chapter.startOffsetMs) && chapter.startOffsetMs >= 0 &&
+        Number.isFinite(chapter.lengthMs) && chapter.lengthMs >= 0
+      )
+      if (valid) {
+        chapters = entries.map((chapter) => ({
+          title: chapter.title,
+          startOffsetMs: chapter.startOffsetMs,
+          startOffsetSec: chapter.startOffsetMs / 1000,
+          lengthMs: chapter.lengthMs
+        }))
+        chaptersAvailability = chapters.length ? 'present' : 'empty'
+      }
+    }
+
+    const cover = typeof candidate.cover === 'string' && candidate.cover ? candidate.cover : undefined
+    return {
+      releaseId,
+      parentBookId,
+      metadata,
+      cover,
+      chapters,
+      availability: {
+        metadata: 'present',
+        cover: cover ? 'present' : 'unknown',
+        chapters: chaptersAvailability
+      }
+    }
   }
 
   #requestForMatch(cache, path, method, body, deadline, expectedMiss404 = false) {

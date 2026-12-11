@@ -38,9 +38,43 @@ class ProviderLibraryItemIdentity extends Model {
         modelName: 'providerLibraryItemIdentity',
         tableName: 'providerLibraryItemIdentities',
         timestamps: false,
-        indexes: [{ name: 'provider_library_item_external_lookup', fields: ['provider', 'externalId'] }]
+        indexes: [{ name: 'provider_library_item_external_lookup', fields: ['provider', 'externalId'] }],
+        hooks: {
+          afterDestroy: async (identity, options) => {
+            if (identity.provider === 'audiobookdb') {
+              await this.invalidateRefreshBinding(identity.libraryItemId, null, options.transaction)
+            }
+          }
+        }
       }
     )
+  }
+
+  static async invalidateRefreshBinding(libraryItemId, externalId, transaction) {
+    const bindingModel = this.sequelize.models.refreshBinding
+    if (!bindingModel) return
+    const binding = await bindingModel.findOne({
+      where: { provider: 'audiobookdb', targetType: 'item', targetId: libraryItemId },
+      transaction
+    })
+    if (!binding) return
+
+    await binding.update(
+      {
+        sourceType: externalId ? 'release' : null,
+        sourceId: externalId,
+        generation: binding.generation + 1,
+        dirty: true
+      },
+      { transaction }
+    )
+    const proposalModel = this.sequelize.models.refreshProposal
+    if (proposalModel) {
+      await proposalModel.update(
+        { stale: true, state: 'stale' },
+        { where: { bindingId: binding.id }, transaction }
+      )
+    }
   }
 
   /**
@@ -69,9 +103,15 @@ class ProviderLibraryItemIdentity extends Model {
       if (existing.externalId === externalId) return false
       existing.externalId = externalId
       await existing.save(options)
+      if (provider === 'audiobookdb') {
+        await this.invalidateRefreshBinding(libraryItemId, externalId, options.transaction)
+      }
       return true
     }
     await this.create({ libraryItemId, provider, externalId }, options)
+    if (provider === 'audiobookdb') {
+      await this.invalidateRefreshBinding(libraryItemId, externalId, options.transaction)
+    }
     return true
   }
 }

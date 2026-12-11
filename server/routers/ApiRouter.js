@@ -36,6 +36,7 @@ const MiscController = require('../controllers/MiscController')
 const ShareController = require('../controllers/ShareController')
 const StatsController = require('../controllers/StatsController')
 const ApiKeyController = require('../controllers/ApiKeyController')
+const AudiobookDBRefreshController = require('../controllers/AudiobookDBRefreshController')
 
 class ApiRouter {
   constructor(Server) {
@@ -344,6 +345,11 @@ class ApiRouter {
     this.router.post('/api-keys', ApiKeyController.middleware.bind(this), ApiKeyController.create.bind(this))
     this.router.patch('/api-keys/:id', ApiKeyController.middleware.bind(this), ApiKeyController.update.bind(this))
     this.router.delete('/api-keys/:id', ApiKeyController.middleware.bind(this), ApiKeyController.delete.bind(this))
+
+    //
+    // AudiobookDB Refresh Routes
+    //
+    this.router.use('/audiobookdb/refresh', AudiobookDBRefreshController.router)
 
     //
     // Misc Routes

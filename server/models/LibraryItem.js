@@ -806,7 +806,37 @@ class LibraryItem extends Model {
           {
             fields: ['mtime']
           }
-        ]
+        ],
+        hooks: {
+          afterDestroy: async (item, options) => {
+            const models = this.sequelize.models
+            if (!models.refreshBinding) return
+            const refreshOptions = options.transaction ? { transaction: options.transaction } : {}
+            const bindings = await models.refreshBinding.findAll({
+              where: { provider: 'audiobookdb', targetType: 'item', targetId: item.id },
+              ...refreshOptions
+            })
+            const work = await models.refreshWork.findAll({
+              where: { targetType: 'item', targetId: item.id },
+              ...refreshOptions
+            })
+            const jobIds = [...new Set(work.map((entry) => entry.jobId))]
+            const bindingIds = bindings.map((binding) => binding.id)
+            await models.refreshProposal.destroy({ where: { targetType: 'item', targetId: item.id }, ...refreshOptions })
+            await models.refreshWork.destroy({ where: { targetType: 'item', targetId: item.id }, ...refreshOptions })
+            if (bindingIds.length) await models.refreshBinding.destroy({ where: { id: bindingIds }, ...refreshOptions })
+            if (jobIds.length) await models.refreshJob.update({ counts: {} }, { where: { id: jobIds }, ...refreshOptions })
+            for (const sourceId of new Set(bindings.map((binding) => binding.sourceId).filter(Boolean))) {
+              const remainingBindings = await models.refreshBinding.count({
+                where: { provider: 'audiobookdb', sourceType: 'release', sourceId },
+                ...refreshOptions
+              })
+              if (!remainingBindings) {
+                await models.refreshResourcePart.destroy({ where: { sourceType: 'release', sourceId }, ...refreshOptions })
+              }
+            }
+          }
+        }
       }
     )
 

@@ -1514,4 +1514,22 @@ describe('AudiobookDB loopback transport', () => {
     expect(results).to.deep.equal([])
     expect(requests).to.deep.equal([])
   })
+
+  it('hydrates refresh data only through validated exact release and book reads', async () => {
+    const request = sinon.stub(provider, '_request')
+    const release = { id: matchedReleaseId, book: { id: 'WQQDcMBQ3qUT' } }
+    const book = { id: 'WQQDcMBQ3qUT', title: 'The Martian' }
+    request.onFirstCall().resolves(release)
+    request.onSecondCall().resolves(book)
+
+    expect(await provider.getRefreshReleaseAndParentBookById(matchedReleaseId)).to.deep.equal({ release, book })
+    expect(request.firstCall.args[0]).to.equal(`/releases/${matchedReleaseId}`)
+    expect(request.secondCall.args[0]).to.equal(`/books/${book.id}?include=releasesExternal,people,series,genres,tags,externalItems,images`)
+    expect(request.firstCall.args[3]).to.equal(request.secondCall.args[3])
+    expect(request.firstCall.args[4]).to.equal(true)
+    expect(request.secondCall.args[4]).to.equal(true)
+
+    expect(await provider.getRefreshReleaseById('../../etc/passwd')).to.equal(null)
+    expect(request.callCount).to.equal(2)
+  })
 })
