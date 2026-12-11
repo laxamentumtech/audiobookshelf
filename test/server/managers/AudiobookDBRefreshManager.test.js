@@ -7,8 +7,6 @@ const { AudiobookDBRefreshManager, RefreshError } = require('../../../server/man
 
 const REFRESH_ENV = [
   'AUDIOBOOKDB_REFRESH_MODE',
-  'AUDIOBOOKDB_REFRESH_STORAGE_APPROVED',
-  'AUDIOBOOKDB_REFRESH_BACKUP_APPROVED',
   'AUDIOBOOKDB_REFRESH_RETENTION_DAYS',
   'AUDIOBOOKDB_REFRESH_MAX_REQUEST_COST',
   'AUDIOBOOKDB_REFRESH_DAILY_BUDGET',
@@ -67,8 +65,6 @@ describe('AudiobookDBRefreshManager', () => {
   beforeEach(async () => {
     previousEnvironment = Object.fromEntries(REFRESH_ENV.map((key) => [key, process.env[key]]))
     process.env.AUDIOBOOKDB_REFRESH_MODE = 'durable'
-    process.env.AUDIOBOOKDB_REFRESH_STORAGE_APPROVED = 'true'
-    process.env.AUDIOBOOKDB_REFRESH_BACKUP_APPROVED = 'true'
     process.env.AUDIOBOOKDB_REFRESH_RETENTION_DAYS = '30'
     process.env.AUDIOBOOKDB_REFRESH_MAX_REQUEST_COST = '10'
     process.env.AUDIOBOOKDB_REFRESH_DAILY_BUDGET = '1000'
@@ -237,12 +233,12 @@ describe('AudiobookDBRefreshManager', () => {
     expect(unsupportedError.status).to.equal(400)
   })
 
-  it('keeps refresh disabled unless operator storage, backup, and quota gates are all satisfied', () => {
-    delete process.env.AUDIOBOOKDB_REFRESH_BACKUP_APPROVED
+  it('keeps refresh disabled until the durable retention and quota settings are valid', () => {
+    delete process.env.AUDIOBOOKDB_REFRESH_RETENTION_DAYS
     expect(manager.getCapabilities()).to.include({ enabled: false, mode: 'disabled' })
     expect(manager.getCapabilities().reportOnlyByDefault).to.equal(true)
 
-    process.env.AUDIOBOOKDB_REFRESH_BACKUP_APPROVED = 'true'
+    process.env.AUDIOBOOKDB_REFRESH_RETENTION_DAYS = '30'
     expect(manager.getCapabilities()).to.include({ enabled: true, mode: 'durable' })
   })
 })

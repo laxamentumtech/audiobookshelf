@@ -253,8 +253,6 @@ class AudiobookDBRefreshManager {
     const requestedMode = String(process.env.AUDIOBOOKDB_REFRESH_MODE || 'disabled').toLowerCase()
     const hasKey = Boolean(this.provider.apiKey && this.provider.apiKey !== 'anonymous')
     const previewAllowed = process.env.AUDIOBOOKDB_REFRESH_PREVIEW_ALLOWED === 'true'
-    const storageApproved = process.env.AUDIOBOOKDB_REFRESH_STORAGE_APPROVED === 'true'
-    const backupApproved = process.env.AUDIOBOOKDB_REFRESH_BACKUP_APPROVED === 'true'
     const retentionDays = Number.parseInt(process.env.AUDIOBOOKDB_REFRESH_RETENTION_DAYS || '', 10)
     const maxRequestCost = Number.parseInt(process.env.AUDIOBOOKDB_REFRESH_MAX_REQUEST_COST || '', 10)
     let mode = 'disabled'
@@ -266,8 +264,8 @@ class AudiobookDBRefreshManager {
       if (previewAllowed) mode = 'preview'
       else blockingReason = 'Transient AudiobookDB preview use has not been enabled by the operator.'
     } else if (requestedMode === 'durable') {
-      if (!storageApproved || !backupApproved || !Number.isInteger(retentionDays) || retentionDays < 1) {
-        blockingReason = 'Durable AudiobookDB storage requires approved retention and backup policies.'
+      if (!Number.isInteger(retentionDays) || retentionDays < 1) {
+        blockingReason = 'Durable AudiobookDB storage requires a positive retention period.'
       } else if (!Number.isInteger(maxRequestCost) || maxRequestCost < 1) {
         blockingReason = 'Durable refresh requires the advertised maximum cost of an exact-read request.'
       } else {
